@@ -1025,6 +1025,7 @@ where
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, coerce_fn))
         .or_else(|| ree_coercion(lhs_type, rhs_type, true, coerce_fn))
+        .or_else(|| date_timestamp_comparison_coercion(lhs_type, rhs_type))
         .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
         .or_else(|| string_coercion(lhs_type, rhs_type))
         .or_else(|| list_coercion(lhs_type, rhs_type, coerce_fn))
@@ -1074,6 +1075,32 @@ pub fn comparison_coercion_with_session_timezone(
         .get_input_types()
         .ok()
         .map(|(lhs_type, _)| lhs_type)
+}
+
+/// Coerce a `Date32`/`Date64` and a `Timestamp` to a timezone-less timestamp in
+/// the timestamp's own unit, so comparing them does not require nanoseconds,
+/// which cannot hold dates before 1677 or after 2262.
+///
+/// A `Date32` is a whole number of days, so it is exact in any unit. A `Date64`
+/// counts milliseconds, so it is not coerced to a coarser unit than that.
+///
+/// Used by [`comparison_coercion`]. Other contexts, such as
+/// [`type_union_coercion`], keep coercing to nanoseconds.
+fn date_timestamp_comparison_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+
+    match (lhs_type, rhs_type) {
+        (Timestamp(unit, _), Date32) | (Date32, Timestamp(unit, _)) => {
+            Some(Timestamp(*unit, None))
+        }
+        (Timestamp(unit, _), Date64) | (Date64, Timestamp(unit, _)) => {
+            Some(Timestamp(timeunit_coercion(unit, &Millisecond), None))
+        }
+        _ => None,
+    }
 }
 
 /// Coerce a numeric/string pair to the numeric type.

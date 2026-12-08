@@ -1232,3 +1232,36 @@ fn test_comparison_coercion_with_session_timezone() {
         Some(DataType::Utf8)
     );
 }
+
+#[test]
+fn test_date_timestamp_comparison_coercion_keeps_timestamp_unit() -> Result<()> {
+    let utc: Option<Arc<str>> = Some("UTC".into());
+    for unit in [Second, Millisecond, Microsecond, Nanosecond] {
+        for tz in [None, utc.clone()] {
+            let timestamp = DataType::Timestamp(unit, tz);
+            let expected_date32 = DataType::Timestamp(unit, None);
+            // A `Date64` counts milliseconds, which seconds cannot hold
+            let expected_date64 = DataType::Timestamp(
+                if unit == Second { Millisecond } else { unit },
+                None,
+            );
+            for (date, expected) in [
+                (DataType::Date32, expected_date32),
+                (DataType::Date64, expected_date64),
+            ] {
+                for (lhs, rhs) in [(&timestamp, &date), (&date, &timestamp)] {
+                    let (lhs, rhs) = BinaryTypeCoercer::new(lhs, &Operator::Lt, rhs)
+                        .get_input_types()?;
+                    assert_eq!((lhs, rhs), (expected.clone(), expected.clone()));
+                }
+            }
+        }
+    }
+
+    // Contexts that unify rather than compare keep using nanoseconds
+    assert_eq!(
+        type_union_coercion(&DataType::Date32, &DataType::Timestamp(Microsecond, None)),
+        Some(DataType::Timestamp(Nanosecond, None))
+    );
+    Ok(())
+}

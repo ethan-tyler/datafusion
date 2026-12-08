@@ -1,0 +1,788 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+##########
+## Timestamps outside the nanosecond range (1677-09-21 to 2262-04-11)
+##
+## A `Timestamp(s | ms | µs)` column can hold values that `Timestamp(ns)`
+## cannot. Comparing such a column with a string, `DATE` or `TIMESTAMP`
+## literal must not go through nanoseconds when the value fits the column's
+## own unit.
+##
+## Related: https://github.com/apache/datafusion/issues/27995
+##########
+
+statement ok
+RESET datafusion.execution.time_zone
+
+statement ok
+CREATE TABLE wide AS
+SELECT
+  arrow_cast(v, 'Timestamp(µs, "UTC")') AS us_utc,
+  arrow_cast(v, 'Timestamp(µs)') AS us,
+  arrow_cast(v / 1000, 'Timestamp(ms)') AS ms,
+  arrow_cast(v / 1000000, 'Timestamp(s)') AS s
+FROM (VALUES
+  (-30610224000000000), -- 1000-01-01
+  (946684800000000),    -- 2000-01-01
+  (32503680000000000)   -- 3000-01-01
+) AS t(v);
+
+##########
+## Every statement of the issue, on microsecond columns with and without a time zone
+##########
+
+query P
+SELECT us_utc FROM wide WHERE us_utc < TIMESTAMP '1000-01-01 00:00:01' ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z
+
+query P
+SELECT us FROM wide WHERE us < TIMESTAMP '1000-01-01 00:00:01' ORDER BY us;
+----
+1000-01-01T00:00:00
+
+query P
+SELECT us_utc FROM wide WHERE us_utc < '1000-01-01T00:00:01' ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z
+
+query P
+SELECT us FROM wide WHERE us < '1000-01-01T00:00:01' ORDER BY us;
+----
+1000-01-01T00:00:00
+
+query P
+SELECT us_utc FROM wide WHERE us_utc < DATE '1000-01-02' ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z
+
+query P
+SELECT us FROM wide WHERE us < DATE '1000-01-02' ORDER BY us;
+----
+1000-01-01T00:00:00
+
+# The literal on the left
+query P
+SELECT us FROM wide WHERE TIMESTAMP '1000-01-01 00:00:01' > us ORDER BY us;
+----
+1000-01-01T00:00:00
+
+query P
+SELECT us FROM wide WHERE '1000-01-01T00:00:01' > us ORDER BY us;
+----
+1000-01-01T00:00:00
+
+# After 2262
+query P
+SELECT us_utc FROM wide WHERE us_utc > TIMESTAMP '2500-01-01 00:00:00' ORDER BY us_utc;
+----
+3000-01-01T00:00:00Z
+
+query P
+SELECT us FROM wide WHERE us > '2500-01-01' ORDER BY us;
+----
+3000-01-01T00:00:00
+
+query P
+SELECT us FROM wide WHERE us > DATE '2500-01-01' ORDER BY us;
+----
+3000-01-01T00:00:00
+
+# BETWEEN and IN take the same path
+query P
+SELECT us FROM wide WHERE us BETWEEN '0500-01-01' AND '1500-01-01' ORDER BY us;
+----
+1000-01-01T00:00:00
+
+query P
+SELECT us FROM wide WHERE us IN ('1000-01-01T00:00:00', '3000-01-01T00:00:00') ORDER BY us;
+----
+1000-01-01T00:00:00
+3000-01-01T00:00:00
+
+# The column is not cast to nanoseconds
+query TT
+EXPLAIN SELECT us FROM wide WHERE us < '1000-01-01T00:00:01';
+----
+logical_plan
+01)Filter: wide.us < TimestampMicrosecond(-30610223999000000, None)
+02)--TableScan: wide projection=[us]
+physical_plan
+01)FilterExec: us@0 < -30610223999000000
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+##########
+## Millisecond and second columns
+##########
+
+query P
+SELECT ms FROM wide WHERE ms < TIMESTAMP '1000-01-01 00:00:01' ORDER BY ms;
+----
+1000-01-01T00:00:00
+
+query P
+SELECT s FROM wide WHERE s < TIMESTAMP '1000-01-01 00:00:01' ORDER BY s;
+----
+1000-01-01T00:00:00
+
+query P
+SELECT ms FROM wide WHERE ms > '2500-01-01' ORDER BY ms;
+----
+3000-01-01T00:00:00
+
+query P
+SELECT s FROM wide WHERE s > '2500-01-01' ORDER BY s;
+----
+3000-01-01T00:00:00
+
+query P
+SELECT ms FROM wide WHERE ms < DATE '1000-01-02' ORDER BY ms;
+----
+1000-01-01T00:00:00
+
+query P
+SELECT s FROM wide WHERE s < DATE '1000-01-02' ORDER BY s;
+----
+1000-01-01T00:00:00
+
+##########
+## A pre-1677 value compared with an in-range literal
+## (the column used to be cast to nanoseconds)
+##########
+
+query PBBBB
+SELECT us, us < TIMESTAMP '2000-01-01', us = '2000-01-01', us < '2000-02-01', us < DATE '2000-01-01' AS lt_date
+FROM wide ORDER BY us;
+----
+1000-01-01T00:00:00 true false true true
+2000-01-01T00:00:00 false true true false
+3000-01-01T00:00:00 false false false false
+
+query PBBBB
+SELECT s, s < TIMESTAMP '2000-01-01', s = '2000-01-01', s < '2000-02-01', s < DATE '2000-01-01' AS lt_date
+FROM wide ORDER BY s;
+----
+1000-01-01T00:00:00 true false true true
+2000-01-01T00:00:00 false true true false
+3000-01-01T00:00:00 false false false false
+
+query I
+SELECT count(*) FROM wide WHERE us_utc < TIMESTAMP '2000-01-01';
+----
+1
+
+##########
+## Comparisons stay exact for strings with more precision than the column
+##########
+
+statement ok
+CREATE TABLE prec AS
+SELECT
+  arrow_cast(v, 'Timestamp(µs)') AS us,
+  arrow_cast(v / 1000, 'Timestamp(ms)') AS ms,
+  arrow_cast(v / 1000000, 'Timestamp(s)') AS s
+FROM (VALUES
+  (946684800000000), -- 2000-01-01T00:00:00
+  (946684800000001), -- 2000-01-01T00:00:00.000001
+  (946684801000000)  -- 2000-01-01T00:00:01
+) AS t(v);
+
+# Sub-microsecond string: 0.0000005 lies between the first two rows
+query PBBBBBB
+SELECT us,
+  us = '2000-01-01T00:00:00.0000005',
+  us <> '2000-01-01T00:00:00.0000005',
+  us < '2000-01-01T00:00:00.0000005',
+  us <= '2000-01-01T00:00:00.0000005',
+  us > '2000-01-01T00:00:00.0000005',
+  us >= '2000-01-01T00:00:00.0000005'
+FROM prec ORDER BY us;
+----
+2000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00.000001 false true false false true true
+2000-01-01T00:00:01 false true false false true true
+
+query PBBBBBB
+SELECT us,
+  us = TIMESTAMP '2000-01-01 00:00:00.0000005',
+  us <> TIMESTAMP '2000-01-01 00:00:00.0000005',
+  us < TIMESTAMP '2000-01-01 00:00:00.0000005',
+  us <= TIMESTAMP '2000-01-01 00:00:00.0000005',
+  us > TIMESTAMP '2000-01-01 00:00:00.0000005',
+  us >= TIMESTAMP '2000-01-01 00:00:00.0000005'
+FROM prec ORDER BY us;
+----
+2000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00.000001 false true false false true true
+2000-01-01T00:00:01 false true false false true true
+
+# The literal on the left flips the operators
+query PBBBBBB
+SELECT us,
+  '2000-01-01T00:00:00.0000005' = us,
+  '2000-01-01T00:00:00.0000005' <> us,
+  '2000-01-01T00:00:00.0000005' < us,
+  '2000-01-01T00:00:00.0000005' <= us,
+  '2000-01-01T00:00:00.0000005' > us,
+  '2000-01-01T00:00:00.0000005' >= us
+FROM prec ORDER BY us;
+----
+2000-01-01T00:00:00 false true false false true true
+2000-01-01T00:00:00.000001 false true true true false false
+2000-01-01T00:00:01 false true true true false false
+
+# Sub-millisecond string on a millisecond column and fractional second on a second column
+query PBBBBBB
+SELECT ms,
+  ms = '2000-01-01T00:00:00.0005',
+  ms <> '2000-01-01T00:00:00.0005',
+  ms < '2000-01-01T00:00:00.0005',
+  ms <= '2000-01-01T00:00:00.0005',
+  ms > '2000-01-01T00:00:00.0005',
+  ms >= '2000-01-01T00:00:00.0005'
+FROM prec ORDER BY ms;
+----
+2000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:01 false true false false true true
+
+query PBBBBBB
+SELECT s,
+  s = '2000-01-01T00:00:00.5',
+  s <> '2000-01-01T00:00:00.5',
+  s < '2000-01-01T00:00:00.5',
+  s <= '2000-01-01T00:00:00.5',
+  s > '2000-01-01T00:00:00.5',
+  s >= '2000-01-01T00:00:00.5'
+FROM prec ORDER BY s;
+----
+2000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:01 false true false false true true
+
+# A string that is exact in the column's unit
+query PBBBBBB
+SELECT us,
+  us = '2000-01-01T00:00:00.000001',
+  us <> '2000-01-01T00:00:00.000001',
+  us < '2000-01-01T00:00:00.000001',
+  us <= '2000-01-01T00:00:00.000001',
+  us > '2000-01-01T00:00:00.000001',
+  us >= '2000-01-01T00:00:00.000001'
+FROM prec ORDER BY us;
+----
+2000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00.000001 true false false true false true
+2000-01-01T00:00:01 false true false false true true
+
+# A string outside the nanosecond range
+query PBBBBBB
+SELECT us,
+  us = '1000-01-01T00:00:00',
+  us <> '1000-01-01T00:00:00',
+  us < '1000-01-01T00:00:00',
+  us <= '1000-01-01T00:00:00',
+  us > '1000-01-01T00:00:00',
+  us >= '1000-01-01T00:00:00'
+FROM wide ORDER BY us;
+----
+1000-01-01T00:00:00 true false false true false true
+2000-01-01T00:00:00 false true false false true true
+3000-01-01T00:00:00 false true false false true true
+
+query PBBBBBB
+SELECT us,
+  us = TIMESTAMP '3000-01-01 00:00:00',
+  us <> TIMESTAMP '3000-01-01 00:00:00',
+  us < TIMESTAMP '3000-01-01 00:00:00',
+  us <= TIMESTAMP '3000-01-01 00:00:00',
+  us > TIMESTAMP '3000-01-01 00:00:00',
+  us >= TIMESTAMP '3000-01-01 00:00:00'
+FROM wide ORDER BY us;
+----
+1000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00 false true true true false false
+3000-01-01T00:00:00 true false false true false true
+
+query PBBBBBB
+SELECT us,
+  us = DATE '1000-01-01',
+  us <> DATE '1000-01-01',
+  us < DATE '1000-01-01',
+  us <= DATE '1000-01-01',
+  us > DATE '1000-01-01',
+  us >= DATE '1000-01-01'
+FROM wide ORDER BY us;
+----
+1000-01-01T00:00:00 true false false true false true
+2000-01-01T00:00:00 false true false false true true
+3000-01-01T00:00:00 false true false false true true
+
+# Strings with digits finer than the unit, and column values that nanoseconds cannot hold.
+# 1000-01-01 is before 1970, where the cut-off of the digits has to round down.
+query PBBBBBB
+SELECT us,
+  us = '1000-01-01T00:00:00.0000005',
+  us <> '1000-01-01T00:00:00.0000005',
+  us < '1000-01-01T00:00:00.0000005',
+  us <= '1000-01-01T00:00:00.0000005',
+  us > '1000-01-01T00:00:00.0000005',
+  us >= '1000-01-01T00:00:00.0000005'
+FROM wide ORDER BY us;
+----
+1000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00 false true false false true true
+3000-01-01T00:00:00 false true false false true true
+
+query PBBBBBB
+SELECT us_utc,
+  us_utc = TIMESTAMP '3000-01-01 00:00:00.0000005',
+  us_utc <> TIMESTAMP '3000-01-01 00:00:00.0000005',
+  us_utc < TIMESTAMP '3000-01-01 00:00:00.0000005',
+  us_utc <= TIMESTAMP '3000-01-01 00:00:00.0000005',
+  us_utc > TIMESTAMP '3000-01-01 00:00:00.0000005',
+  us_utc >= TIMESTAMP '3000-01-01 00:00:00.0000005'
+FROM wide ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z false true true true false false
+2000-01-01T00:00:00Z false true true true false false
+3000-01-01T00:00:00Z false true true true false false
+
+query PBBBBBB
+SELECT s,
+  s = '1000-01-01T00:00:00.5',
+  s <> '1000-01-01T00:00:00.5',
+  s < '1000-01-01T00:00:00.5',
+  s <= '1000-01-01T00:00:00.5',
+  s > '1000-01-01T00:00:00.5',
+  s >= '1000-01-01T00:00:00.5'
+FROM wide ORDER BY s;
+----
+1000-01-01T00:00:00 false true true true false false
+2000-01-01T00:00:00 false true false false true true
+3000-01-01T00:00:00 false true false false true true
+
+# The literal on the left, with NULL and the operators that are never NULL
+query PBBBB
+SELECT us,
+  '1000-01-01T00:00:00.0000005' > us,
+  '1000-01-01T00:00:00.0000005' = us,
+  us IS NOT DISTINCT FROM '1000-01-01T00:00:00.0000005',
+  us IS DISTINCT FROM '1000-01-01T00:00:00.0000005'
+FROM (SELECT us FROM wide UNION ALL SELECT NULL) ORDER BY us;
+----
+1000-01-01T00:00:00 true false false true
+2000-01-01T00:00:00 false false false true
+3000-01-01T00:00:00 false false false true
+NULL NULL NULL false true
+
+query PBB
+SELECT us, us <> '1000-01-01T00:00:00.0000005', us <= '1000-01-01T00:00:00.0000005'
+FROM (SELECT us FROM wide UNION ALL SELECT NULL) ORDER BY us;
+----
+1000-01-01T00:00:00 true true
+2000-01-01T00:00:00 true false
+3000-01-01T00:00:00 true false
+NULL NULL NULL
+
+# BETWEEN and IN
+query PBB
+SELECT us,
+  us BETWEEN '1000-01-01T00:00:00.0000005' AND '2000-01-01T00:00:00.0000005',
+  us NOT BETWEEN '1000-01-01T00:00:00.0000005' AND '2000-01-01T00:00:00.0000005'
+FROM wide ORDER BY us;
+----
+1000-01-01T00:00:00 false true
+2000-01-01T00:00:00 true false
+3000-01-01T00:00:00 false true
+
+query PBBB
+SELECT us,
+  us IN ('1000-01-01T00:00:00.0000005'),
+  us NOT IN ('1000-01-01T00:00:00.0000005'),
+  us IN ('1000-01-01T00:00:00.0000005', '3000-01-01')
+FROM (SELECT us FROM wide UNION ALL SELECT NULL) ORDER BY us;
+----
+1000-01-01T00:00:00 false true false
+2000-01-01T00:00:00 false true false
+3000-01-01T00:00:00 false true true
+NULL NULL NULL NULL
+
+# With a WHERE clause
+query P
+SELECT us FROM prec WHERE us < '2000-01-01T00:00:00.0000005' ORDER BY us;
+----
+2000-01-01T00:00:00
+
+query P
+SELECT us FROM prec WHERE us >= '2000-01-01T00:00:00.0000005' ORDER BY us;
+----
+2000-01-01T00:00:00.000001
+2000-01-01T00:00:01
+
+query I
+SELECT count(*) FROM prec WHERE us = '2000-01-01T00:00:00.0000005';
+----
+0
+
+# A timezone-aware column
+query PBB
+SELECT us_utc, us_utc < '2000-01-01T00:00:00.0000005', us_utc < '1000-01-01T00:00:01'
+FROM wide ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z true true
+2000-01-01T00:00:00Z true false
+3000-01-01T00:00:00Z false false
+
+##########
+## A time zone-less literal is still read in the session time zone when the
+## column has a time zone, and a string in the time zone of the column
+##########
+
+statement ok
+SET datafusion.execution.time_zone = '+05:00';
+
+# 2000-01-01 05:00:00 at +05:00 is 2000-01-01T00:00:00Z. A string is read in the
+# time zone of the column, here 05:00:00 UTC.
+query PBB
+SELECT us_utc,
+  us_utc < TIMESTAMP '2000-01-01 05:00:00' AS lt_timestamp,
+  us_utc < '2000-01-01 05:00:00' AS lt_string
+FROM wide ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z true true
+2000-01-01T00:00:00Z false true
+3000-01-01T00:00:00Z false false
+
+# The same, with a literal that needs nanoseconds
+query PBB
+SELECT us_utc,
+  us_utc < TIMESTAMP '2000-01-01 05:00:00.0000001' AS lt_timestamp,
+  us_utc < '2000-01-01 05:00:00.0000001' AS lt_string
+FROM wide ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z true true
+2000-01-01T00:00:00Z true true
+3000-01-01T00:00:00Z false false
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+##########
+## An explicit precision is supported and not affected
+##########
+
+query TP
+SELECT arrow_typeof(TIMESTAMP(6) '1000-01-01 00:00:00'), TIMESTAMP(6) '1000-01-01 00:00:00';
+----
+Timestamp(µs) 1000-01-01T00:00:00
+
+query P
+SELECT CAST('1000-01-01' AS TIMESTAMP(3));
+----
+1000-01-01T00:00:00
+
+query P
+SELECT us FROM wide WHERE us < TIMESTAMP(6) '1000-01-01 00:00:01';
+----
+1000-01-01T00:00:00
+
+##########
+## More comparisons: offsets, daylight saving time, NULLs, BETWEEN and IN
+##########
+
+statement ok
+CREATE TABLE edge AS
+SELECT
+  arrow_cast(v, 'Timestamp(µs, "UTC")') AS us_utc,
+  arrow_cast(v, 'Timestamp(µs)') AS us
+FROM (VALUES
+  (-30610224000000000), -- 1000-01-01T00:00:00
+  (-30610191600000000), -- 1000-01-01T09:00:00
+  (946684800000000)     -- 2000-01-01T00:00:00
+) AS t(v);
+
+# A string with an offset is read as the instant it names, for a column with and without a time zone.
+# 1000-01-01T12:00:00+05:00 is 07:00:00 UTC
+query PBBB
+SELECT us,
+  us < '1000-01-01T12:00:00+05:00',
+  us < '1000-01-01T12:00:00.0000005+05:00',
+  us = '1000-01-01T14:00:00+05:00'
+FROM edge ORDER BY us;
+----
+1000-01-01T00:00:00 true true false
+1000-01-01T09:00:00 false false true
+2000-01-01T00:00:00 false false false
+
+query PBBB
+SELECT us_utc,
+  us_utc < '1000-01-01T12:00:00+05:00',
+  us_utc < '1000-01-01T12:00:00.0000005+05:00',
+  us_utc = '1000-01-01T14:00:00+05:00'
+FROM edge ORDER BY us_utc;
+----
+1000-01-01T00:00:00Z true true false
+1000-01-01T09:00:00Z false false true
+2000-01-01T00:00:00Z false false false
+
+# In the nanosecond range the result is what a cast to nanoseconds gives
+query PBBBB
+SELECT us,
+  us < '2000-01-01T05:00:00+05:00',
+  us < arrow_cast('2000-01-01T05:00:00+05:00', 'Timestamp(ns)'),
+  us < '2000-01-01T05:00:00.0000005+05:00',
+  us < arrow_cast('2000-01-01T05:00:00.0000005+05:00', 'Timestamp(ns)')
+FROM edge WHERE us > '1999-01-01';
+----
+2000-01-01T00:00:00 false false true true
+
+# Arrow 60.1's `from_local_datetime(..).single()` rejects DST-gap and DST-overlap local times, as timestamps_timezone.slt asserts.
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+statement ok
+CREATE TABLE dst AS
+SELECT arrow_cast(v, 'Timestamp(µs, "America/New_York")') AS us_ny
+FROM (VALUES
+  (1710052200000000), -- 2024-03-10T06:30:00Z, 01:30:00 EST
+  (1710054000000000), -- 2024-03-10T07:00:00Z, 03:00:00 EDT
+  (1710055800000000), -- 2024-03-10T07:30:00Z, 03:30:00 EDT
+  (1730611800000000), -- 2024-11-03T05:30:00Z, 01:30:00 EDT
+  (1730615400000000), -- 2024-11-03T06:30:00Z, 01:30:00 EST
+  (1730617200000000)  -- 2024-11-03T07:00:00Z, 02:00:00 EST
+) AS t(v);
+
+statement error Error parsing timestamp from '2024-03-10 02:30:00': error computing timezone offset
+SELECT us_ny < '2024-03-10 02:30:00' FROM dst;
+
+statement error Error parsing timestamp from '2024-03-10 02:30:00': error computing timezone offset
+SELECT arrow_cast('2024-03-10 02:30:00', 'Timestamp(ns, "America/New_York")');
+
+statement error Error parsing timestamp from '2024-11-03 01:30:00': error computing timezone offset
+SELECT us_ny < '2024-11-03 01:30:00' FROM dst;
+
+statement error Error parsing timestamp from '2024-11-03 01:30:00': error computing timezone offset
+SELECT arrow_cast('2024-11-03 01:30:00', 'Timestamp(ns, "America/New_York")');
+
+statement error Error parsing timestamp from '2024-03-10 02:30:00.0000005': error computing timezone offset
+SELECT us_ny < '2024-03-10 02:30:00.0000005' FROM dst;
+
+statement error Error parsing timestamp from '2024-03-10 02:30:00.0000005': error computing timezone offset
+SELECT arrow_cast('2024-03-10 02:30:00.0000005', 'Timestamp(ns, "America/New_York")');
+
+statement error Error parsing timestamp from '2024-11-03 01:30:00.0000005': error computing timezone offset
+SELECT us_ny < '2024-11-03 01:30:00.0000005' FROM dst;
+
+statement error Error parsing timestamp from '2024-11-03 01:30:00.0000005': error computing timezone offset
+SELECT arrow_cast('2024-11-03 01:30:00.0000005', 'Timestamp(ns, "America/New_York")');
+
+# A TIMESTAMP literal is read in the session time zone
+query PBB
+SELECT us_ny, us_ny < TIMESTAMP '2024-03-10 02:30:00',
+  us_ny < arrow_cast(TIMESTAMP '2024-03-10 02:30:00', 'Timestamp(ns)')
+FROM dst ORDER BY us_ny;
+----
+2024-03-10T01:30:00-05:00 true true
+2024-03-10T03:00:00-04:00 true true
+2024-03-10T03:30:00-04:00 false false
+2024-11-03T01:30:00-04:00 false false
+2024-11-03T01:30:00-05:00 false false
+2024-11-03T02:00:00-05:00 false false
+
+query PBB
+SELECT us_ny, us_ny < TIMESTAMP '2024-11-03 01:30:00.0000005',
+  us_ny < arrow_cast(TIMESTAMP '2024-11-03 01:30:00.0000005', 'Timestamp(ns)')
+FROM dst ORDER BY us_ny;
+----
+2024-03-10T01:30:00-05:00 true true
+2024-03-10T03:00:00-04:00 true true
+2024-03-10T03:30:00-04:00 true true
+2024-11-03T01:30:00-04:00 true true
+2024-11-03T01:30:00-05:00 true true
+2024-11-03T02:00:00-05:00 false false
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+DROP TABLE dst;
+
+# BETWEEN with only one bound finer than the unit, and NOT BETWEEN, with a NULL row
+query PBBBB
+SELECT us,
+  us BETWEEN '1000-01-01T00:00:00' AND '2000-01-01T00:00:00.0000005',
+  us BETWEEN '1000-01-01T00:00:00.0000005' AND '2000-01-01T00:00:00',
+  us NOT BETWEEN '1000-01-01T00:00:00' AND '2000-01-01T00:00:00.0000005',
+  us NOT BETWEEN '1000-01-01T00:00:00.0000005' AND '2000-01-01T00:00:00'
+FROM (SELECT us FROM edge UNION ALL SELECT NULL) ORDER BY us;
+----
+1000-01-01T00:00:00 true false false true
+1000-01-01T09:00:00 true true false false
+2000-01-01T00:00:00 true true false false
+NULL NULL NULL NULL NULL
+
+# IN and NOT IN with elements that are representable, finer than the unit, and NULL
+query PBBBB
+SELECT us,
+  us IN ('1000-01-01T00:00:00', '2000-01-01T00:00:00.0000005', NULL),
+  us NOT IN ('1000-01-01T00:00:00', '2000-01-01T00:00:00.0000005', NULL),
+  us IN ('1000-01-01T00:00:00', '2000-01-01T00:00:00.0000005'),
+  us NOT IN ('1000-01-01T00:00:00', '2000-01-01T00:00:00.0000005')
+FROM (SELECT us FROM edge UNION ALL SELECT NULL) ORDER BY us;
+----
+1000-01-01T00:00:00 true false true false
+1000-01-01T09:00:00 NULL NULL false true
+2000-01-01T00:00:00 NULL NULL false true
+NULL NULL NULL NULL NULL
+
+query PBBBB
+SELECT us,
+  us IN ('2000-01-01T00:00:00.0000005', NULL),
+  us NOT IN ('2000-01-01T00:00:00.0000005', NULL),
+  us IN ('2000-01-01T00:00:00.0000005'),
+  us NOT IN ('2000-01-01T00:00:00.0000005')
+FROM (SELECT us FROM edge UNION ALL SELECT NULL) ORDER BY us;
+----
+1000-01-01T00:00:00 NULL NULL false true
+1000-01-01T09:00:00 NULL NULL false true
+2000-01-01T00:00:00 NULL NULL false true
+NULL NULL NULL NULL NULL
+
+# The rewritten `=` and `<>` are NULL for a NULL column, under NOT, OR, AND and CASE
+query PBBBBBBBT
+SELECT us,
+  NOT (us = '2000-01-01T00:00:00.0000005') AS not_eq,
+  NOT (us <> '2000-01-01T00:00:00.0000005') AS not_ne,
+  (us = '2000-01-01T00:00:00.0000005') OR true AS eq_or_true,
+  (us = '2000-01-01T00:00:00.0000005') OR false AS eq_or_false,
+  (us <> '2000-01-01T00:00:00.0000005') AND false AS ne_and_false,
+  (us <> '2000-01-01T00:00:00.0000005') AND true AS ne_and_true,
+  (us = '2000-01-01T00:00:00.0000005') IS NULL AS eq_is_null,
+  CASE WHEN us = '2000-01-01T00:00:00.0000005' THEN 'eq'
+       WHEN us <> '2000-01-01T00:00:00.0000005' THEN 'ne'
+       ELSE 'null' END AS case_when
+FROM (SELECT us FROM edge UNION ALL SELECT NULL) ORDER BY us;
+----
+1000-01-01T00:00:00 true false true false false true false ne
+1000-01-01T09:00:00 true false true false false true false ne
+2000-01-01T00:00:00 true false true false false true false ne
+NULL NULL NULL true NULL false NULL true null
+
+# A column expression that is volatile is not rewritten, as that would evaluate
+# it twice, and is compared as nanoseconds if the string has finer digits
+query PBB
+SELECT us,
+  CASE WHEN random() < 2 THEN us END < '2000-01-01T00:00:00.0000005',
+  CASE WHEN random() < 2 THEN us END = '2000-01-01T00:00:00.0000005'
+FROM edge WHERE us > '1999-01-01' ORDER BY us;
+----
+2000-01-01T00:00:00 true false
+
+# and otherwise in the unit of the column
+query PB
+SELECT us, CASE WHEN random() < 2 THEN us END < '1000-01-01T00:00:01'
+FROM edge ORDER BY us;
+----
+1000-01-01T00:00:00 true
+1000-01-01T09:00:00 false
+2000-01-01T00:00:00 false
+
+# Date64 counts milliseconds. A column is compared in milliseconds at least, and
+# a value that is not a whole second is not lost for a column of seconds
+query PBBB
+SELECT us,
+  us < arrow_cast('1000-01-02', 'Date64'),
+  us = arrow_cast('1000-01-01', 'Date64'),
+  arrow_cast(946684800500, 'Date64') > arrow_cast(arrow_cast(946684800, 'Timestamp(s)'), 'Timestamp(s)')
+FROM edge ORDER BY us;
+----
+1000-01-01T00:00:00 true true true
+1000-01-01T09:00:00 true false true
+2000-01-01T00:00:00 false false true
+
+# Prepared statements. A placeholder without a type, or typed as a timestamp,
+# takes the type of the column or the declared type, and a string given to
+# EXECUTE is cast to it: digits finer than the column are dropped, and
+# TIMESTAMP, which is nanoseconds, cannot hold 1000-01-01. This is not changed
+# by this. A VARCHAR placeholder is replaced before the comparison is coerced,
+# so it is exact.
+statement ok
+PREPARE untyped AS SELECT us FROM edge WHERE us < $1 ORDER BY us;
+
+query P
+EXECUTE untyped('1000-01-01T00:00:01');
+----
+1000-01-01T00:00:00
+
+query P
+EXECUTE untyped('1000-01-01T00:00:00.0000005');
+----
+
+statement ok
+PREPARE timestamp_typed(TIMESTAMP) AS SELECT us FROM edge WHERE us < $1 ORDER BY us;
+
+statement error Overflow converting 1000-01-01 00:00:01 to Nanosecond
+EXECUTE timestamp_typed('1000-01-01T00:00:01');
+
+statement ok
+PREPARE varchar_typed(VARCHAR) AS SELECT us FROM edge WHERE us < $1 ORDER BY us;
+
+query P
+EXECUTE varchar_typed('1000-01-01T00:00:00.0000005');
+----
+1000-01-01T00:00:00
+
+query P
+EXECUTE varchar_typed('1000-01-01T00:00:00');
+----
+
+statement ok
+DROP TABLE edge;
+
+##########
+## Nanosecond columns and timestamp-vs-timestamp comparisons are unchanged
+##########
+
+query PBB
+SELECT arrow_cast(946684800000000000, 'Timestamp(ns)') AS t,
+  arrow_cast(946684800000000000, 'Timestamp(ns)') < '2000-01-01T00:00:00.000000001',
+  arrow_cast(946684800000000000, 'Timestamp(ns)') = '2000-01-01';
+----
+2000-01-01T00:00:00 true true
+
+# A nanosecond literal that needs the nanosecond column
+query B
+SELECT arrow_cast(946684800000000001, 'Timestamp(ns)') > TIMESTAMP '2000-01-01 00:00:00';
+----
+true
+
+# A nanosecond value out of the microsecond column's range is still compared exactly
+query B
+SELECT arrow_cast(946684800000000, 'Timestamp(µs)') < arrow_cast(946684800000000001, 'Timestamp(ns)');
+----
+true
+
+##########
+## A standalone TIMESTAMP literal is still Timestamp(ns), so it still cannot
+## hold a value outside the nanosecond range
+##########
+
+query T
+SELECT arrow_typeof(TIMESTAMP '2000-01-01 00:00:00');
+----
+Timestamp(ns)
+
+statement error Overflow converting 1000-01-01 00:00:00 to Nanosecond
+SELECT TIMESTAMP '1000-01-01 00:00:00';
+
+statement error Overflow converting 1000-01-01 00:00:00 to Nanosecond
+SELECT CAST('1000-01-01' AS TIMESTAMP);
+
+statement ok
+DROP TABLE wide;
+
+statement ok
+DROP TABLE prec;

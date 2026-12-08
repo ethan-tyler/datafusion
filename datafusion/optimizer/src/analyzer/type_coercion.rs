@@ -5,6 +5,8 @@
 //! Optimizer rule for type validation and coercion
 
 use arrow::compute::can_cast_types;
+use arrow::compute::kernels::cast_utils::string_to_datetime;
+use chrono::Utc;
 use datafusion_expr::binary::BinaryTypeCoercer;
 use itertools::Itertools as _;
 use std::sync::{Arc, LazyLock};
@@ -504,6 +506,95 @@ impl<'a> TypeCoercionRewriter<'a> {
         }
     }
 
+    /// Coerces `left op right`. A comparison of a timestamp with a string literal is
+    /// rewritten, instead of coerced to nanoseconds, when that is exact.
+    fn coerce_binary_expr(&self, left: Expr, op: Operator, right: Expr) -> Result<Expr> {
+        let (left, right) = if is_comparison_operator(&op) {
+            let left_type = left.get_type(self.schema)?;
+            let right_type = right.get_type(self.schema)?;
+            let left = retarget_timestamp_literal(left, &right_type);
+            let right = retarget_timestamp_literal(right, &left_type);
+            match (left, right) {
+                (column, TimestampLiteral::Finer { truncated, .. })
+                    if !column.expr().is_volatile() =>
+                {
+                    return self.coerce_finer_comparison(
+                        column.into_expr(),
+                        op,
+                        truncated,
+                    );
+                }
+                (TimestampLiteral::Finer { truncated, .. }, column)
+                    if !column.expr().is_volatile() && op.swap().is_some() =>
+                {
+                    let op = op.swap().unwrap_or(op);
+                    return self.coerce_finer_comparison(
+                        column.into_expr(),
+                        op,
+                        truncated,
+                    );
+                }
+                (left, right) => (left.into_expr(), right.into_expr()),
+            }
+        } else {
+            (left, right)
+        };
+        let (left, right) =
+            self.coerce_binary_op(left, self.schema, op, right, self.schema)?;
+        Ok(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(left),
+            op,
+            Box::new(right),
+        )))
+    }
+
+    /// Coerces `column op S`, where `S` has digits finer than the unit of the
+    /// timestamp `column`, and `truncated` is `S` cast to that unit, which drops
+    /// them. Every value of `column` is a whole number of that unit, so it lies
+    /// on one side of `S` or the other and never equals it. The comparison is
+    /// then exact in the unit of `column`, which is never cast to nanoseconds.
+    ///
+    /// This is the same mapping as the preimage of `CAST(column AS Timestamp(ns)) op S`
+    /// in `datafusion_expr_common::casts::cast_predicate_preimage` for ordered operators,
+    /// but it cannot reuse it: that runs in the simplifier on a literal that was already
+    /// folded to nanoseconds, which is the step that fails for dates outside 1677-2262,
+    /// and it does not rewrite `=` and `<>` when no value of the column maps to the literal.
+    fn coerce_finer_comparison(
+        &self,
+        column: Expr,
+        op: Operator,
+        truncated: Expr,
+    ) -> Result<Expr> {
+        let unknown = lit(ScalarValue::Boolean(None));
+        match op {
+            Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+                // `column < S` is `column <= trunc(S)`, `column >= S` is `column > trunc(S)`
+                let op = match op {
+                    Operator::Lt | Operator::LtEq => Operator::LtEq,
+                    _ => Operator::Gt,
+                };
+                let (left, right) = self.coerce_binary_op(
+                    column,
+                    self.schema,
+                    op,
+                    truncated,
+                    self.schema,
+                )?;
+                Ok(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    op,
+                    Box::new(right),
+                )))
+            }
+            // Never equal, and NULL for a NULL column
+            Operator::Eq => Ok(column.is_null().and(unknown)),
+            Operator::NotEq => Ok(column.is_not_null().or(unknown)),
+            // These are never NULL
+            Operator::IsNotDistinctFrom => Ok(lit(false)),
+            _ => Ok(lit(true)),
+        }
+    }
+
     fn coerce_binary_op(
         &self,
         left: Expr,
@@ -914,15 +1005,9 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     case_insensitive,
                 ))))
             }
-            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                let (left, right) =
-                    self.coerce_binary_op(*left, self.schema, op, *right, self.schema)?;
-                Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(left),
-                    op,
-                    Box::new(right),
-                ))))
-            }
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => Ok(Transformed::yes(
+                self.coerce_binary_expr(*left, op, *right)?,
+            )),
             Expr::Between(Between {
                 expr,
                 negated,
@@ -930,6 +1015,25 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 high,
             }) => {
                 let expr_type = expr.get_type(self.schema)?;
+                let low = retarget_timestamp_literal(*low, &expr_type);
+                let high = retarget_timestamp_literal(*high, &expr_type);
+                if !expr.is_volatile() && (low.is_finer() || high.is_finer()) {
+                    // As two comparisons, so that each can be rewritten
+                    let (low, high) = (low.into_expr(), high.into_expr());
+                    let (low_op, high_op) = if negated {
+                        (Operator::Lt, Operator::Gt)
+                    } else {
+                        (Operator::GtEq, Operator::LtEq)
+                    };
+                    let low = self.coerce_binary_expr(*expr.clone(), low_op, low)?;
+                    let high = self.coerce_binary_expr(*expr, high_op, high)?;
+                    return Ok(Transformed::yes(if negated {
+                        low.or(high)
+                    } else {
+                        low.and(high)
+                    }));
+                }
+                let (low, high) = (Box::new(low.into_expr()), Box::new(high.into_expr()));
                 let low_type = low.get_type(self.schema)?;
                 let low_coerced_type = comparison_coercion_with_session_timezone(
                     &expr_type,
@@ -965,6 +1069,27 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 negated,
             }) => {
                 let expr_data_type = expr.get_type(self.schema)?;
+                let list = list
+                    .into_iter()
+                    .map(|list_expr| {
+                        retarget_timestamp_literal(list_expr, &expr_data_type)
+                    })
+                    .collect::<Vec<_>>();
+                // No element with digits finer than the column's unit can equal it
+                let has_finer = !expr.is_volatile() && list.iter().any(|l| l.is_finer());
+                let list = list
+                    .into_iter()
+                    .filter(|l| !(has_finer && l.is_finer()))
+                    .map(TimestampLiteral::into_expr)
+                    .collect::<Vec<_>>();
+                if has_finer && list.is_empty() {
+                    let unknown = lit(ScalarValue::Boolean(None));
+                    return Ok(Transformed::yes(if negated {
+                        expr.is_not_null().or(unknown)
+                    } else {
+                        expr.is_null().and(unknown)
+                    }));
+                }
                 let list_data_types = list
                     .iter()
                     .map(|list_expr| list_expr.get_type(self.schema))
@@ -1244,6 +1369,125 @@ fn get_widest_type_in_family(given_type: &DataType) -> Option<&DataType> {
         DataType::Float16 | DataType::Float32 => Some(&DataType::Float64),
         _ => None,
     }
+}
+
+fn is_comparison_operator(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    )
+}
+
+/// A string literal compared with a timestamp, see [`retarget_timestamp_literal`].
+enum TimestampLiteral {
+    /// Not applicable: returned as is
+    Other(Expr),
+    /// Cast to the unit of the other side, which loses nothing
+    Exact(Expr),
+    /// The string has digits finer than the unit of the other side
+    Finer {
+        /// The literal as it was
+        original: Expr,
+        /// The literal cast to the unit of the other side, dropping those digits
+        truncated: Expr,
+    },
+}
+
+impl TimestampLiteral {
+    fn is_finer(&self) -> bool {
+        matches!(self, Self::Finer { .. })
+    }
+
+    fn expr(&self) -> &Expr {
+        match self {
+            Self::Other(expr) | Self::Exact(expr) => expr,
+            Self::Finer { original, .. } => original,
+        }
+    }
+
+    /// The expression to coerce the usual way, to nanoseconds if need be
+    fn into_expr(self) -> Expr {
+        match self {
+            Self::Other(expr) | Self::Exact(expr) => expr,
+            Self::Finer { original, .. } => original,
+        }
+    }
+}
+
+/// Casts a string literal, or the `CAST` the SQL planner wraps around the string
+/// of a `TIMESTAMP '...'` literal, to the unit of the timestamp `other_type` it
+/// is compared with, instead of to nanoseconds, which cannot hold dates before
+/// 1677 or after 2262.
+///
+/// That is exact unless the string has digits finer than that unit, which the
+/// cast would drop. Type coercion alone cannot tell, because it does not see the
+/// value. See [`TypeCoercionRewriter::coerce_finer_comparison`] for that case.
+fn retarget_timestamp_literal(expr: Expr, other_type: &DataType) -> TimestampLiteral {
+    let DataType::Timestamp(unit, other_tz) = other_type else {
+        return TimestampLiteral::Other(expr);
+    };
+    if *unit == TimeUnit::Nanosecond {
+        return TimestampLiteral::Other(expr);
+    }
+
+    // The string, and the time zone it is read in
+    let (string, tz) = match &expr {
+        Expr::Literal(value, _) => match value.try_as_str() {
+            Some(Some(string)) => (string, other_tz),
+            _ => return TimestampLiteral::Other(expr),
+        },
+        Expr::Cast(Cast { expr: inner, field }) => {
+            match (inner.as_ref(), field.data_type()) {
+                (
+                    Expr::Literal(value, _),
+                    DataType::Timestamp(TimeUnit::Nanosecond, tz),
+                ) => match value.try_as_str() {
+                    Some(Some(string)) => (string, tz),
+                    _ => return TimestampLiteral::Other(expr),
+                },
+                _ => return TimestampLiteral::Other(expr),
+            }
+        }
+        _ => return TimestampLiteral::Other(expr),
+    };
+    let Some(exact) = is_exact_in_unit(string, unit) else {
+        return TimestampLiteral::Other(expr);
+    };
+
+    let data_type = DataType::Timestamp(*unit, tz.clone());
+    let cast_expr = match &expr {
+        Expr::Cast(Cast { expr: inner, .. }) => inner.as_ref().clone(),
+        literal => literal.clone(),
+    };
+    let cast_expr = Expr::Cast(Cast::new(Box::new(cast_expr), data_type));
+    if exact {
+        TimestampLiteral::Exact(cast_expr)
+    } else {
+        TimestampLiteral::Finer {
+            original: expr,
+            truncated: cast_expr,
+        }
+    }
+}
+
+/// Returns whether `string` is a timestamp with no digits finer than `unit`, or
+/// `None` if it is not a timestamp.
+fn is_exact_in_unit(string: &str, unit: &TimeUnit) -> Option<bool> {
+    let nanos_per_unit = match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    };
+    let datetime = string_to_datetime(&Utc, string).ok()?;
+    Some(datetime.timestamp_subsec_nanos() % nanos_per_unit == 0)
 }
 
 /// Coerces the given (window frame) `bound` to `target_type`.
@@ -1798,6 +2042,7 @@ mod test {
 
     use std::sync::Arc;
 
+    use super::retarget_timestamp_literal;
     use arrow::datatypes::DataType::Utf8;
     use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder, TimeUnit};
     use insta::assert_snapshot;
@@ -3691,5 +3936,59 @@ mod test {
           EmptyRelation: rows=0
         "#,
         )
+    }
+    #[test]
+    fn retarget_timestamp_literal_keeps_the_unit_of_the_other_side() {
+        use super::TimestampLiteral::{Exact, Finer, Other};
+
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let string = || lit("1000-01-01T00:00:00");
+        let finer = || lit("2000-01-01T00:00:00.0000005");
+
+        // A string is cast to the other side's unit and time zone
+        let Exact(expr) = retarget_timestamp_literal(string(), &micros) else {
+            panic!("expected an exact literal");
+        };
+        assert_eq!(expr, cast(string(), micros.clone()));
+
+        // The `CAST` of a `TIMESTAMP '...'` keeps its own time zone
+        let Exact(expr) =
+            retarget_timestamp_literal(cast(string(), nanos.clone()), &micros)
+        else {
+            panic!("expected an exact literal");
+        };
+        assert_eq!(
+            expr,
+            cast(string(), DataType::Timestamp(TimeUnit::Microsecond, None))
+        );
+
+        // Digits finer than the unit are kept apart, the literal as it was
+        let Finer {
+            original,
+            truncated,
+        } = retarget_timestamp_literal(finer(), &micros)
+        else {
+            panic!("expected a literal with finer digits");
+        };
+        assert_eq!(original, finer());
+        assert_eq!(truncated, cast(finer(), micros.clone()));
+
+        // A nanosecond column, a string that does not parse, other types and
+        // other expressions are left alone
+        let others = [
+            (string(), &nanos),
+            (lit("not a timestamp"), &micros),
+            (string(), &Utf8),
+            (cast(string(), DataType::Date32), &micros),
+            (col("a"), &micros),
+        ];
+        for (expr, other_type) in others {
+            let Other(result) = retarget_timestamp_literal(expr.clone(), other_type)
+            else {
+                panic!("expected {expr} to be left alone");
+            };
+            assert_eq!(result, expr);
+        }
     }
 }
