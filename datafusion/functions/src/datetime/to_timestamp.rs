@@ -861,13 +861,6 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
     name: &str,
     timezone: Option<&Arc<str>>,
 ) -> Result<ColumnarValue> {
-    let factor = match T::UNIT {
-        Second => 1_000_000_000,
-        Millisecond => 1_000_000,
-        Microsecond => 1_000,
-        Nanosecond => 1,
-    };
-
     let tz = match timezone {
         Some(tz) => Some(tz.parse::<Tz>()?),
         None => None,
@@ -876,19 +869,21 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
     match args.len() {
         1 => handle::<T, _>(
             args,
-            move |s| {
-                string_to_timestamp_nanos_with_timezone(tz.as_ref(), s)
-                    .map(|n| n / factor)
-            },
+            move |s| string_to_timestamp_with_timezone(T::UNIT, tz.as_ref(), s),
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
         ),
         n if n >= 2 => handle_multiple::<T, _, _>(
             args,
             move |s, format| {
-                string_to_timestamp_nanos_formatted_with_timezone(tz.as_ref(), s, format)
+                string_to_timestamp_formatted_with_timezone(
+                    T::UNIT,
+                    tz.as_ref(),
+                    s,
+                    format,
+                )
             },
-            |n| n / factor,
+            |n| n,
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
         ),
@@ -1580,10 +1575,94 @@ mod tests {
         );
     }
 
+    #[test]
+    fn string_to_timestamp_in_each_unit() {
+        let utc: Tz = "UTC".parse().unwrap();
+        let units = [(Second, 1), (Millisecond, 1_000), (Microsecond, 1_000_000)];
+
+        // Outside the nanosecond range, so not reachable through nanoseconds
+        for (s, secs) in [
+            ("1000-01-01T00:00:00", -30610224000_i64),
+            ("1000-01-01T01:00:00+01:00", -30610224000),
+            ("3000-01-01T00:00:00Z", 32503680000),
+        ] {
+            for (unit, per_second) in units {
+                assert_eq!(
+                    string_to_timestamp_with_timezone(unit, Some(&utc), s).unwrap(),
+                    secs * per_second,
+                    "{s} in {unit:?}"
+                );
+            }
+        }
+
+        // The name of the time zone applies to a string without an offset
+        let new_york: Tz = "America/New_York".parse().unwrap();
+        assert_eq!(
+            string_to_timestamp_with_timezone(
+                Microsecond,
+                Some(&new_york),
+                "3000-01-01T00:00:00"
+            )
+            .unwrap(),
+            (32503680000 + 5 * 3600) * 1_000_000
+        );
+
+        // Inside the nanosecond range, the result is what dividing the
+        // nanoseconds gave, including the truncation toward zero before 1970
+        for s in [
+            "1900-01-01T00:00:01.9999999",
+            "1969-12-31T23:59:59.5",
+            "2020-09-08T13:42:29.190855",
+        ] {
+            let nanos =
+                string_to_timestamp_with_timezone(Nanosecond, Some(&utc), s).unwrap();
+            for (unit, factor) in [
+                (Second, 1_000_000_000),
+                (Millisecond, 1_000_000),
+                (Microsecond, 1_000),
+            ] {
+                assert_eq!(
+                    string_to_timestamp_with_timezone(unit, Some(&utc), s).unwrap(),
+                    nanos / factor,
+                    "{s} in {unit:?}"
+                );
+            }
+        }
+
+        for (unit, per_second) in units {
+            assert_eq!(
+                string_to_timestamp_formatted_with_timezone(
+                    unit,
+                    Some(&utc),
+                    "1000-01-01 12:00",
+                    "%Y-%m-%d %H:%M"
+                )
+                .unwrap(),
+                (-30610224000 + 12 * 3600) * per_second
+            );
+        }
+
+        // Nanoseconds still have their own range, and the error says where to go
+        for result in [
+            string_to_timestamp_with_timezone(Nanosecond, Some(&utc), "1000-01-01"),
+            string_to_timestamp_formatted_with_timezone(
+                Nanosecond,
+                Some(&utc),
+                "1000-01-01",
+                "%Y-%m-%d",
+            ),
+        ] {
+            assert_contains!(
+                result.unwrap_err().to_string(),
+                "have to be between 1677-09-21T00:12:44.0 and 2262-04-11T23:47:16.854775804. Use to_timestamp_seconds, to_timestamp_millis or to_timestamp_micros"
+            );
+        }
+    }
+
     fn parse_timestamp_formatted(s: &str, format: &str) -> Result<i64, DataFusionError> {
         let tz: Tz = "UTC".parse()?;
         let result =
-            string_to_timestamp_nanos_formatted_with_timezone(Some(&tz), s, format);
+            string_to_timestamp_formatted_with_timezone(Nanosecond, Some(&tz), s, format);
         if let Err(e) = &result {
             eprintln!("Error parsing timestamp '{s}' using format '{format}': {e:?}");
         }

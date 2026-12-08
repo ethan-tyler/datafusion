@@ -24,35 +24,58 @@ use datafusion_common::{
 use datafusion_expr::ColumnarValue;
 
 /// Error message if nanosecond conversion request beyond supported interval
-const ERR_NANOSECONDS_NOT_SUPPORTED: &str = "The dates that can be represented as nanoseconds have to be between 1677-09-21T00:12:44.0 and 2262-04-11T23:47:16.854775804";
+const ERR_NANOSECONDS_NOT_SUPPORTED: &str = "The dates that can be represented as nanoseconds have to be between 1677-09-21T00:12:44.0 and 2262-04-11T23:47:16.854775804. Use to_timestamp_seconds, to_timestamp_millis or to_timestamp_micros for dates outside this range";
 
 static UTC: LazyLock<Tz> = LazyLock::new(|| "UTC".parse().expect("UTC is always valid"));
 
-/// Converts a string representation of a date‑time into a timestamp expressed in
-/// nanoseconds since the Unix epoch.
+/// Converts `dt` to a timestamp in `unit`, directly and without going through
+/// nanoseconds. Any `DateTime` that chrono can hold (about +-262,142 years) fits
+/// in seconds, milliseconds and microseconds.
+///
+/// A fraction finer than `unit` is truncated toward zero.
+fn datetime_to_timestamp<Tz: TimeZone>(dt: &DateTime<Tz>, unit: TimeUnit) -> Result<i64> {
+    let nanos_per_unit: i128 = match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    };
+    let nanos = i128::from(dt.timestamp()) * 1_000_000_000
+        + i128::from(dt.timestamp_subsec_nanos());
+    i64::try_from(nanos / nanos_per_unit).map_err(|_| match unit {
+        TimeUnit::Nanosecond => exec_datafusion_err!("{ERR_NANOSECONDS_NOT_SUPPORTED}"),
+        _ => exec_datafusion_err!(
+            "{} seconds since the epoch is out of range for a {unit:?} timestamp",
+            dt.timestamp()
+        ),
+    })
+}
+
+/// Converts a string representation of a date‑time into a timestamp in `unit`
+/// since the Unix epoch.
 ///
 /// This helper is a thin wrapper around the more general `string_to_datetime`
 /// function. It accepts an optional `timezone` which, if `None`, defaults to
 /// Coordinated Universal Time (UTC). The string `s` must contain a valid
 /// date‑time format that can be parsed by the underlying chrono parser.
 ///
+/// The strings accepted are those of arrow's cast from a string to a timestamp,
+/// which only reads four-digit years (0000 to 9999).
+///
 /// # Return Value
 ///
-/// * `Ok(i64)` – The number of nanoseconds since `1970‑01‑01T00:00:00Z`.
+/// * `Ok(i64)` – The number of `unit`s since `1970‑01‑01T00:00:00Z`.
 /// * `Err(DataFusionError)` – If the string cannot be parsed, the parsed
-///   value is out of range (between 1677-09-21T00:12:44.0 and 2262-04-11T23:47:16.854775804)
-///   or the parsed value does not correspond to an unambiguous time.
-pub(crate) fn string_to_timestamp_nanos_with_timezone(
+///   value is out of the range of nanoseconds (between 1677-09-21T00:12:44.0
+///   and 2262-04-11T23:47:16.854775804), when `unit` is nanoseconds, or the
+///   parsed value does not correspond to an unambiguous time.
+pub(crate) fn string_to_timestamp_with_timezone(
+    unit: TimeUnit,
     timezone: Option<&Tz>,
     s: &str,
 ) -> Result<i64> {
     let tz = timezone.unwrap_or(&UTC);
-    let dt = string_to_datetime(tz, s)?;
-    let parsed = dt
-        .timestamp_nanos_opt()
-        .ok_or_else(|| exec_datafusion_err!("{ERR_NANOSECONDS_NOT_SUPPORTED}"))?;
-
-    Ok(parsed)
+    datetime_to_timestamp(&string_to_datetime(tz, s)?, unit)
 }
 
 /// Checks that all the arguments from the second are of type [Utf8], [LargeUtf8] or [Utf8View]
@@ -171,7 +194,7 @@ pub(crate) fn string_to_datetime_formatted<T: TimeZone>(
 }
 
 /// Accepts a string with a `chrono` format and converts it to a
-/// nanosecond precision timestamp relative to the provided `timezone`.
+/// timestamp in `unit` relative to the provided `timezone`.
 ///
 /// See [`chrono::format::strftime`] for the full set of supported formats.
 ///
@@ -183,10 +206,9 @@ pub(crate) fn string_to_datetime_formatted<T: TimeZone>(
 ///
 /// ## Timestamp Precision
 ///
-/// Function uses the maximum precision timestamps supported by
-/// Arrow (nanoseconds stored as a 64-bit integer) timestamps. This
-/// means the range of dates that timestamps can represent is ~1677 AD
-/// to 2262 AM
+/// For nanoseconds (stored as a 64-bit integer) the range of dates that can be
+/// represented is ~1677 AD to 2262 AD. The other units are only limited by
+/// chrono, which reads years from -262143 to 262142.
 ///
 /// ## Timezone / Offset Handling
 ///
@@ -197,17 +219,16 @@ pub(crate) fn string_to_datetime_formatted<T: TimeZone>(
 ///
 /// [`chrono::format::strftime`]: https://docs.rs/chrono/latest/chrono/format/strftime/index.html
 #[inline]
-pub(crate) fn string_to_timestamp_nanos_formatted_with_timezone(
+pub(crate) fn string_to_timestamp_formatted_with_timezone(
+    unit: TimeUnit,
     timezone: Option<&Tz>,
     s: &str,
     format: &str,
 ) -> Result<i64, DataFusionError> {
-    let dt = string_to_datetime_formatted(timezone.unwrap_or(&UTC), s, format)?;
-    let parsed = dt
-        .timestamp_nanos_opt()
-        .ok_or_else(|| exec_datafusion_err!("{ERR_NANOSECONDS_NOT_SUPPORTED}"))?;
-
-    Ok(parsed)
+    datetime_to_timestamp(
+        &string_to_datetime_formatted(timezone.unwrap_or(&UTC), s, format)?,
+        unit,
+    )
 }
 
 /// Accepts a string with a `chrono` format and converts it to a

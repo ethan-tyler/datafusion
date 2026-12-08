@@ -786,3 +786,175 @@ DROP TABLE wide;
 
 statement ok
 DROP TABLE prec;
+
+##########
+## to_timestamp_{seconds,millis,micros} parse straight to their unit, so they are
+## not limited to the nanosecond range. A string without a format is read like
+## `CAST` reads it (four-digit years, 0000 to 9999) and with a format, by chrono
+## (years -262143 to 262142). Integers and floats are not parsed at all.
+##########
+
+query PPP
+SELECT
+  to_timestamp_seconds('1000-01-01T00:00:00'),
+  to_timestamp_millis('1000-01-01T00:00:00'),
+  to_timestamp_micros('1000-01-01T00:00:00');
+----
+1000-01-01T00:00:00 1000-01-01T00:00:00 1000-01-01T00:00:00
+
+query TTT
+SELECT
+  arrow_typeof(to_timestamp_seconds('1000-01-01T00:00:00')),
+  arrow_typeof(to_timestamp_millis('1000-01-01T00:00:00')),
+  arrow_typeof(to_timestamp_micros('1000-01-01T00:00:00'));
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs)
+
+query PPP
+SELECT
+  to_timestamp_seconds('3000-01-01T00:00:00'),
+  to_timestamp_millis('3000-01-01T00:00:00'),
+  to_timestamp_micros('3000-01-01T00:00:00');
+----
+3000-01-01T00:00:00 3000-01-01T00:00:00 3000-01-01T00:00:00
+
+query PPP
+SELECT
+  to_timestamp_seconds('0001-01-01T00:00:00Z'),
+  to_timestamp_millis('0001-01-01T00:00:00Z'),
+  to_timestamp_micros('0001-01-01T00:00:00Z');
+----
+0001-01-01T00:00:00 0001-01-01T00:00:00 0001-01-01T00:00:00
+
+# Digits finer than the function's unit are truncated
+query PPP
+SELECT
+  to_timestamp_seconds('3000-01-01T00:00:01.9'),
+  to_timestamp_millis('3000-01-01T00:00:00.1239'),
+  to_timestamp_micros('3000-01-01T00:00:00.1234569');
+----
+3000-01-01T00:00:01 3000-01-01T00:00:00.123 3000-01-01T00:00:00.123456
+
+# A time zone offset
+
+query PPP
+SELECT
+  to_timestamp_seconds('1000-01-01T00:00:00+05:00'),
+  to_timestamp_millis('1000-01-01T00:00:00+05:00'),
+  to_timestamp_micros('1000-01-01T00:00:00+05:00');
+----
+0999-12-31T19:00:00 0999-12-31T19:00:00 0999-12-31T19:00:00
+
+# With format arguments
+query PPP
+SELECT
+  to_timestamp_seconds('1000-01-01 12:00', '%Y-%m-%d %H:%M'),
+  to_timestamp_millis('1000-01-01 12:00', '%Y-%m-%d %H:%M'),
+  to_timestamp_micros('1000-01-01 12:00', '%Y-%m-%d %H:%M');
+----
+1000-01-01T12:00:00 1000-01-01T12:00:00 1000-01-01T12:00:00
+
+# Over a column, and in a comparison
+query PPP
+SELECT
+  to_timestamp_seconds(d), to_timestamp_millis(d), to_timestamp_micros(d)
+FROM (VALUES ('1000-01-01T00:00:00'), ('2000-01-01T00:00:00'), ('3000-01-01T00:00:00')) AS t(d)
+ORDER BY d;
+----
+1000-01-01T00:00:00 1000-01-01T00:00:00 1000-01-01T00:00:00
+2000-01-01T00:00:00 2000-01-01T00:00:00 2000-01-01T00:00:00
+3000-01-01T00:00:00 3000-01-01T00:00:00 3000-01-01T00:00:00
+
+query B
+SELECT arrow_cast(-30610224000000000, 'Timestamp(µs)') = to_timestamp_micros('1000-01-01T00:00:00');
+----
+true
+
+# Without a format, the limits are those of the string cast: years 0000 and 9999
+query PPP
+SELECT
+  to_timestamp_seconds('0000-01-01T00:00:00'),
+  to_timestamp_millis('0000-01-01T00:00:00'),
+  to_timestamp_micros('0000-01-01T00:00:00');
+----
+0000-01-01T00:00:00 0000-01-01T00:00:00 0000-01-01T00:00:00
+
+query PPP
+SELECT
+  to_timestamp_seconds('9999-12-31T23:59:59'),
+  to_timestamp_millis('9999-12-31T23:59:59.999'),
+  to_timestamp_micros('9999-12-31T23:59:59.999999');
+----
+9999-12-31T23:59:59 9999-12-31T23:59:59.999 9999-12-31T23:59:59.999999
+
+statement error Error parsing timestamp from '10000-01-01T00:00:00': error parsing date
+SELECT to_timestamp_seconds('10000-01-01T00:00:00');
+
+statement error Error parsing timestamp from '10000-01-01T00:00:00': error parsing date
+SELECT to_timestamp_millis('10000-01-01T00:00:00');
+
+statement error Error parsing timestamp from '10000-01-01T00:00:00': error parsing date
+SELECT to_timestamp_micros('10000-01-01T00:00:00');
+
+statement error Error parsing timestamp from '-0001-01-01T00:00:00': error parsing date
+SELECT to_timestamp_seconds('-0001-01-01T00:00:00');
+
+statement error Error parsing timestamp from '-0001-01-01T00:00:00': error parsing date
+SELECT to_timestamp_millis('-0001-01-01T00:00:00');
+
+statement error Error parsing timestamp from '-0001-01-01T00:00:00': error parsing date
+SELECT to_timestamp_micros('-0001-01-01T00:00:00');
+
+# The cast has the same limits
+statement error Error parsing timestamp from '10000-01-01T00:00:00': error parsing date
+SELECT arrow_cast('10000-01-01T00:00:00', 'Timestamp(µs)');
+
+# With a format, chrono reads years -262143 to 262142. The last and first
+# instants, as the integers in each unit
+query III
+SELECT
+  arrow_cast(to_timestamp_seconds('-262143-01-01 00:00:00', '%Y-%m-%d %H:%M:%S'), 'Int64'),
+  arrow_cast(to_timestamp_millis('-262143-01-01 00:00:00', '%Y-%m-%d %H:%M:%S'), 'Int64'),
+  arrow_cast(to_timestamp_micros('-262143-01-01 00:00:00', '%Y-%m-%d %H:%M:%S'), 'Int64');
+----
+-8334601228800 -8334601228800000 -8334601228800000000
+
+query III
+SELECT
+  arrow_cast(to_timestamp_seconds('+262142-12-31 23:59:59', '%Y-%m-%d %H:%M:%S'), 'Int64'),
+  arrow_cast(to_timestamp_millis('+262142-12-31 23:59:59.999', '%Y-%m-%d %H:%M:%S%.f'), 'Int64'),
+  arrow_cast(to_timestamp_micros('+262142-12-31 23:59:59.999999', '%Y-%m-%d %H:%M:%S%.f'), 'Int64');
+----
+8210266876799 8210266876799999 8210266876799999999
+
+# One step past each limit
+statement error Error parsing timestamp from '\+262143\-01\-01 00:00:00' using format '%Y\-%m\-%d %H:%M:%S': input is out of range
+SELECT to_timestamp_seconds('+262143-01-01 00:00:00', '%Y-%m-%d %H:%M:%S');
+
+statement error Error parsing timestamp from '\+262143\-01\-01 00:00:00' using format '%Y\-%m\-%d %H:%M:%S': input is out of range
+SELECT to_timestamp_millis('+262143-01-01 00:00:00', '%Y-%m-%d %H:%M:%S');
+
+statement error Error parsing timestamp from '\+262143\-01\-01 00:00:00' using format '%Y\-%m\-%d %H:%M:%S': input is out of range
+SELECT to_timestamp_micros('+262143-01-01 00:00:00', '%Y-%m-%d %H:%M:%S');
+
+statement error Error parsing timestamp from '\-262144\-12\-31 23:59:59' using format '%Y\-%m\-%d %H:%M:%S': input is out of range
+SELECT to_timestamp_seconds('-262144-12-31 23:59:59', '%Y-%m-%d %H:%M:%S');
+
+statement error Error parsing timestamp from '\-262144\-12\-31 23:59:59' using format '%Y\-%m\-%d %H:%M:%S': input is out of range
+SELECT to_timestamp_millis('-262144-12-31 23:59:59', '%Y-%m-%d %H:%M:%S');
+
+statement error Error parsing timestamp from '\-262144\-12\-31 23:59:59' using format '%Y\-%m\-%d %H:%M:%S': input is out of range
+SELECT to_timestamp_micros('-262144-12-31 23:59:59', '%Y-%m-%d %H:%M:%S');
+
+# Integers are not parsed, so they have the whole range of the unit
+query III
+SELECT
+  arrow_cast(to_timestamp_seconds(9223372036854775807), 'Int64'),
+  arrow_cast(to_timestamp_millis(-9223372036854775808), 'Int64'),
+  arrow_cast(to_timestamp_micros(9223372036854775807), 'Int64');
+----
+9223372036854775807 -9223372036854775808 9223372036854775807
+
+# to_timestamp returns nanoseconds and still fails outside their range
+statement error The dates that can be represented as nanoseconds have to be between
+SELECT to_timestamp('1000-01-01T00:00:00');
