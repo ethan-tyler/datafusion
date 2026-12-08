@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+##########
+## `greatest` and `least` return a value of the common type of their arguments,
+## so a timestamp mixed with a `DATE` or another timestamp keeps its time zone.
+##########
+
+statement ok
+RESET datafusion.execution.time_zone
+
+statement ok
+CREATE TABLE t AS
+SELECT
+  arrow_cast(v, 'Timestamp(µs, "UTC")') AS utc,
+  arrow_cast(v, 'Timestamp(µs, "+05:30")') AS fixed,
+  arrow_cast(v, 'Timestamp(µs, "America/New_York")') AS named,
+  arrow_cast(v, 'Timestamp(µs)') AS naive
+FROM (VALUES
+  (1577880000000000), -- 2020-01-01 12:00:00 UTC
+  (1590969600000000)  -- 2020-06-01 00:00:00 UTC
+) AS t(v);
+
+##########
+## With a DATE
+##########
+
+# The type, for every kind of time zone, and for both functions and argument orders
+query TTTT
+SELECT
+  arrow_typeof(greatest(utc, DATE '2020-03-01')),
+  arrow_typeof(greatest(fixed, DATE '2020-03-01')),
+  arrow_typeof(greatest(named, DATE '2020-03-01')),
+  arrow_typeof(greatest(naive, DATE '2020-03-01'))
+FROM t LIMIT 1;
+----
+Timestamp(µs, "UTC") Timestamp(µs, "+05:30") Timestamp(µs, "America/New_York") Timestamp(µs)
+
+query TTTT
+SELECT
+  arrow_typeof(least(DATE '2020-03-01', utc)),
+  arrow_typeof(least(DATE '2020-03-01', fixed)),
+  arrow_typeof(least(DATE '2020-03-01', named)),
+  arrow_typeof(least(DATE '2020-03-01', naive))
+FROM t LIMIT 1;
+----
+Timestamp(µs, "UTC") Timestamp(µs, "+05:30") Timestamp(µs, "America/New_York") Timestamp(µs)
+
+# A Date64 counts milliseconds
+query TT
+SELECT
+  arrow_typeof(greatest(utc, arrow_cast(DATE '2020-03-01', 'Date64'))),
+  arrow_typeof(least(arrow_cast(DATE '2020-03-01', 'Date64'), naive))
+FROM t LIMIT 1;
+----
+Timestamp(µs, "UTC") Timestamp(µs)
+
+# The values: the date is midnight, in the time zone of the timestamp
+query P
+SELECT greatest(utc, DATE '2020-03-01') FROM t ORDER BY 1;
+----
+2020-03-01T00:00:00Z
+2020-06-01T00:00:00Z
+
+query P
+SELECT least(utc, DATE '2020-03-01') FROM t ORDER BY 1;
+----
+2020-01-01T12:00:00Z
+2020-03-01T00:00:00Z
+
+query P
+SELECT greatest(naive, DATE '2020-03-01') FROM t ORDER BY 1;
+----
+2020-03-01T00:00:00
+2020-06-01T00:00:00
+
+query P
+SELECT least(DATE '2020-03-01', naive) FROM t ORDER BY 1;
+----
+2020-01-01T12:00:00
+2020-03-01T00:00:00
+
+query P
+SELECT greatest(fixed, DATE '2020-03-01') FROM t ORDER BY 1;
+----
+2020-03-01T00:00:00+05:30
+2020-06-01T05:30:00+05:30
+
+query P
+SELECT least(named, DATE '2020-03-01') FROM t ORDER BY 1;
+----
+2020-01-01T07:00:00-05:00
+2020-03-01T00:00:00-05:00
+
+# Out of the nanosecond range
+query P
+SELECT greatest(utc, DATE '9999-12-31') FROM t ORDER BY 1;
+----
+9999-12-31T00:00:00Z
+9999-12-31T00:00:00Z
+
+##########
+## With another timestamp
+##########
+
+query TTTT
+SELECT
+  arrow_typeof(greatest(utc, naive)),
+  arrow_typeof(greatest(naive, utc)),
+  arrow_typeof(least(fixed, naive)),
+  arrow_typeof(least(naive, named))
+FROM t LIMIT 1;
+----
+Timestamp(µs, "UTC") Timestamp(µs, "UTC") Timestamp(µs, "+05:30") Timestamp(µs, "America/New_York")
+
+# A finer unit wins, and the time zone is kept
+query TT
+SELECT
+  arrow_typeof(greatest(utc, arrow_cast(naive, 'Timestamp(ns)'))),
+  arrow_typeof(least(arrow_cast(named, 'Timestamp(ms, "America/New_York")'), naive))
+FROM t LIMIT 1;
+----
+Timestamp(ns, "UTC") Timestamp(µs, "America/New_York")
+
+query P
+SELECT greatest(utc, arrow_cast(naive, 'Timestamp(ns)')) FROM t ORDER BY 1;
+----
+2020-01-01T12:00:00Z
+2020-06-01T00:00:00Z
+
+##########
+## Three arguments
+##########
+
+query TP
+SELECT
+  arrow_typeof(greatest(DATE '2020-03-01', naive, utc)),
+  greatest(DATE '2020-03-01', naive, utc)
+FROM t ORDER BY 2;
+----
+Timestamp(µs, "UTC") 2020-03-01T00:00:00Z
+Timestamp(µs, "UTC") 2020-06-01T00:00:00Z
+
+##########
+## Dates alone are unchanged
+##########
+
+query TD
+SELECT arrow_typeof(greatest(DATE '2020-03-01', DATE '2020-04-01')), greatest(DATE '2020-03-01', DATE '2020-04-01');
+----
+Date32 2020-04-01
+
+##########
+## A DATE at a daylight saving transition at midnight
+##
+## America/Havana skips midnight on 2024-03-10 (00:00 -> 01:00) and repeats it on
+## 2024-11-03 (01:00 -> 00:00). A DATE is its first instant: the first one after
+## the gap, and the earlier of two. This is what `ScalarValue::try_from_date` does.
+##########
+
+statement ok
+CREATE TABLE havana AS
+SELECT
+  id,
+  CAST(d AS DATE) AS d,
+  arrow_cast(far_future, 'Timestamp(µs, "America/Havana")') AS future,
+  arrow_cast(far_past, 'Timestamp(µs, "America/Havana")') AS past
+FROM (VALUES
+  (1, '2024-03-09', 4102444800000000, 0),         -- an ordinary day
+  (2, '2024-03-10', 4102444800000000, 0),         -- midnight does not exist
+  (3, '2024-11-03', 4102444800000000, 0),         -- midnight happens twice
+  (4, '2024-11-04', 4102444800000000, 0)          -- an ordinary day
+) AS t(id, d, far_future, far_past);
+
+# A literal, which is evaluated while planning
+query PPPP
+SELECT
+  least(arrow_cast(4102444800000000, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-09'),
+  least(arrow_cast(4102444800000000, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-10'),
+  least(arrow_cast(4102444800000000, 'Timestamp(µs, "America/Havana")'), DATE '2024-11-03'),
+  least(arrow_cast(4102444800000000, 'Timestamp(µs, "America/Havana")'), DATE '2024-11-04');
+----
+2024-03-09T00:00:00-05:00 2024-03-10T01:00:00-04:00 2024-11-03T00:00:00-04:00 2024-11-04T00:00:00-05:00
+
+query PPPP
+SELECT
+  greatest(arrow_cast(0, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-09'),
+  greatest(arrow_cast(0, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-10'),
+  greatest(DATE '2024-11-03', arrow_cast(0, 'Timestamp(µs, "America/Havana")')),
+  greatest(DATE '2024-11-04', arrow_cast(0, 'Timestamp(µs, "America/Havana")'));
+----
+2024-03-09T00:00:00-05:00 2024-03-10T01:00:00-04:00 2024-11-03T00:00:00-04:00 2024-11-04T00:00:00-05:00
+
+# A column of dates, evaluated while executing
+query IPT
+SELECT id, greatest(past, d), arrow_typeof(greatest(past, d)) FROM havana ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2 2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+3 2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+4 2024-11-04T00:00:00-05:00 Timestamp(µs, "America/Havana")
+
+query IP
+SELECT id, least(future, d) FROM havana ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00
+2 2024-03-10T01:00:00-04:00
+3 2024-11-03T00:00:00-04:00
+4 2024-11-04T00:00:00-05:00
+
+query IP
+SELECT id, least(d, future) FROM havana ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00
+2 2024-03-10T01:00:00-04:00
+3 2024-11-03T00:00:00-04:00
+4 2024-11-04T00:00:00-05:00
+
+# A column of dates and a column of timestamps, in a Date64 as well
+query IP
+SELECT id, greatest(past, arrow_cast(d, 'Date64')) FROM havana ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00
+2 2024-03-10T01:00:00-04:00
+3 2024-11-03T00:00:00-04:00
+4 2024-11-04T00:00:00-05:00
+
+# The instant is the first one after the gap, 01:00 -04:00 (= 05:00 UTC)
+query IB
+SELECT id, greatest(past, d) = arrow_cast(1710046800, 'Timestamp(s, "America/Havana")') FROM havana WHERE id = 2;
+----
+2 true
+
+# What the time zone does to a DATE that does not hit a transition is unchanged
+query PPP
+SELECT
+  greatest(arrow_cast(0, 'Timestamp(µs, "UTC")'), DATE '2024-03-10'),
+  greatest(arrow_cast(0, 'Timestamp(µs, "+05:30")'), DATE '2024-03-10'),
+  greatest(arrow_cast(0, 'Timestamp(µs, "America/New_York")'), DATE '2024-03-10');
+----
+2024-03-10T00:00:00Z 2024-03-10T00:00:00+05:30 2024-03-10T00:00:00-05:00
+
+##########
+## NULLIF returns the coerced type too
+##########
+
+query TT
+SELECT
+  arrow_typeof(nullif(utc, DATE '2020-03-01')),
+  arrow_typeof(nullif(DATE '2020-03-01', named))
+FROM t LIMIT 1;
+----
+Timestamp(µs, "UTC") Timestamp(µs, "America/New_York")
+
+query TTTT
+SELECT
+  arrow_typeof(nullif(fixed, DATE '2020-03-01')),
+  arrow_typeof(nullif(naive, DATE '2020-03-01')),
+  arrow_typeof(nullif(utc, naive)),
+  arrow_typeof(nullif(naive, fixed))
+FROM t LIMIT 1;
+----
+Timestamp(µs, "+05:30") Timestamp(µs) Timestamp(µs, "UTC") Timestamp(µs, "+05:30")
+
+# The values: NULL where it is equal to the date at midnight of the zone, also in a gap
+query IP
+SELECT id, nullif(future, d) FROM havana ORDER BY id;
+----
+1 2099-12-31T19:00:00-05:00
+2 2099-12-31T19:00:00-05:00
+3 2099-12-31T19:00:00-05:00
+4 2099-12-31T19:00:00-05:00
+
+query IB
+SELECT id, nullif(arrow_cast(1710046800, 'Timestamp(s, "America/Havana")'), d) IS NULL FROM havana ORDER BY id;
+----
+1 false
+2 true
+3 false
+4 false
+
+query P
+SELECT nullif(arrow_cast(1577836800000000, 'Timestamp(µs, "+05:30")'), DATE '2020-01-01');
+----
+2020-01-01T05:30:00+05:30

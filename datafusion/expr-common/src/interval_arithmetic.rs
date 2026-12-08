@@ -11,13 +11,14 @@ use std::ops::{AddAssign, SubAssign};
 use crate::operator::Operator;
 use crate::type_coercion::binary::{BinaryTypeCoercer, comparison_coercion};
 
-use arrow::compute::{CastOptions, cast_with_options};
+use arrow::compute::CastOptions;
 use arrow::datatypes::{
     DataType, IntervalDayTime, IntervalMonthDayNano, IntervalUnit,
     MAX_DECIMAL128_FOR_EACH_PRECISION, MAX_DECIMAL256_FOR_EACH_PRECISION,
     MIN_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL256_FOR_EACH_PRECISION, TimeUnit,
 };
 use datafusion_common::rounding::{alter_fp_rounding_mode, next_down, next_up};
+use datafusion_common::scalar::cast_array_with_options;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, assert_eq_or_internal_err,
     assert_or_internal_err, internal_err,
@@ -1733,13 +1734,16 @@ pub fn cardinality_ratio(initial_interval: &Interval, final_interval: &Interval)
     }
 }
 
-/// Cast scalar value to the given data type using an arrow kernel.
+/// Cast scalar value to the given data type with the cast of an expression, so that the
+/// bounds of a cast are the bounds of what the cast gives. That is an arrow kernel, except
+/// for a `DATE` cast to a timestamp with a time zone, see [`cast_array_with_options`].
 fn cast_scalar_value(
     value: &ScalarValue,
     data_type: &DataType,
     cast_options: &CastOptions,
 ) -> Result<ScalarValue> {
-    let cast_array = cast_with_options(&value.to_array()?, data_type, cast_options)?;
+    let cast_array =
+        cast_array_with_options(&value.to_array()?, data_type, cast_options)?;
     ScalarValue::try_from_array(&cast_array, 0)
 }
 
@@ -5345,5 +5349,43 @@ mod tests {
                 "Failed for interval: {interval} and value {value:?}",
             );
         }
+    }
+
+    /// The bounds of a cast are the values the cast gives, also for a `DATE` cast to a
+    /// timestamp with a time zone at a daylight saving transition at midnight
+    /// (America/Havana: skipped on 2024-03-10, repeated on 2024-11-03).
+    #[test]
+    fn test_date_to_zoned_timestamp_cast_bounds() -> Result<()> {
+        use arrow::datatypes::TimeUnit;
+        use std::sync::Arc;
+
+        let tz: Arc<str> = Arc::from("America/Havana");
+        let to_type = DataType::Timestamp(TimeUnit::Second, Some(Arc::clone(&tz)));
+        let timestamp =
+            |seconds| ScalarValue::TimestampSecond(Some(seconds), Some(Arc::clone(&tz)));
+        // 2024-03-10: the first instant after the gap, 01:00 -04:00;
+        // 2024-11-03: the earlier midnight, 00:00 -04:00 (Arrow picks 00:00 -05:00)
+        for (days, seconds) in [(19792, 1_710_046_800), (20030, 1_730_606_400)] {
+            for date in [
+                ScalarValue::Date32(Some(days)),
+                ScalarValue::Date64(Some(i64::from(days) * 86_400_000)),
+            ] {
+                let cast = date.cast_to(&to_type)?;
+                assert_eq!(cast, timestamp(seconds), "{date:?}");
+                let bounds =
+                    Interval::from(&date).cast_to(&to_type, &CastOptions::default())?;
+                assert_eq!(bounds, Interval::from(&cast), "{date:?}");
+            }
+        }
+        let bounds = Interval::try_new(
+            ScalarValue::Date32(Some(19792)),
+            ScalarValue::Date32(Some(20030)),
+        )?
+        .cast_to(&to_type, &CastOptions::default())?;
+        assert_eq!(
+            bounds,
+            Interval::try_new(timestamp(1_710_046_800), timestamp(1_730_606_400))?
+        );
+        Ok(())
     }
 }

@@ -1265,3 +1265,37 @@ fn test_date_timestamp_comparison_coercion_keeps_timestamp_unit() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn test_date_timestamp_value_coercion_keeps_timestamp_unit_and_time_zone() {
+    let zones: [Option<Arc<str>>; 4] = [
+        None,
+        Some("UTC".into()),
+        Some("+05:30".into()),
+        Some("America/New_York".into()),
+    ];
+    for unit in [Second, Millisecond, Microsecond, Nanosecond] {
+        for tz in &zones {
+            let timestamp = DataType::Timestamp(unit, tz.clone());
+            // A `Date64` counts milliseconds, which seconds cannot hold
+            let date64_unit = if unit == Second { Millisecond } else { unit };
+            for (date, expected_unit) in
+                [(DataType::Date32, unit), (DataType::Date64, date64_unit)]
+            {
+                let expected = Some(DataType::Timestamp(expected_unit, tz.clone()));
+                assert_eq!(date_timestamp_value_coercion(&timestamp, &date), expected);
+                assert_eq!(date_timestamp_value_coercion(&date, &timestamp), expected);
+            }
+        }
+    }
+
+    // Only a date with a timestamp
+    assert_eq!(
+        date_timestamp_value_coercion(&DataType::Date32, &DataType::Date64),
+        None
+    );
+    assert_eq!(
+        date_timestamp_value_coercion(&DataType::Int32, &DataType::Date32),
+        None
+    );
+}

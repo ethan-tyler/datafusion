@@ -1077,12 +1077,36 @@ pub fn comparison_coercion_with_session_timezone(
         .map(|(lhs_type, _)| lhs_type)
 }
 
-/// Coerce a `Date32`/`Date64` and a `Timestamp` to a timezone-less timestamp in
-/// the timestamp's own unit, so comparing them does not require nanoseconds,
-/// which cannot hold dates before 1677 or after 2262.
+/// Coerce a `Date32`/`Date64` and a `Timestamp` to a timestamp in the
+/// timestamp's own unit and time zone, so combining them does not require
+/// nanoseconds, which cannot hold dates before 1677 or after 2262.
 ///
 /// A `Date32` is a whole number of days, so it is exact in any unit. A `Date64`
 /// counts milliseconds, so it is not coerced to a coarser unit than that.
+///
+/// Unlike [`date_timestamp_comparison_coercion`], the result is a type the
+/// values can be returned as, so it keeps the time zone. Used by functions such
+/// as `greatest` and `least` whose result type is the coerced type.
+pub fn date_timestamp_value_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+
+    match (lhs_type, rhs_type) {
+        (Timestamp(unit, tz), Date32) | (Date32, Timestamp(unit, tz)) => {
+            Some(Timestamp(*unit, tz.clone()))
+        }
+        (Timestamp(unit, tz), Date64) | (Date64, Timestamp(unit, tz)) => {
+            Some(Timestamp(timeunit_coercion(unit, &Millisecond), tz.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Coerce a `Date32`/`Date64` and a `Timestamp` to the timezone-less timestamp
+/// of [`date_timestamp_value_coercion`], which is only suitable as the type
+/// both sides of a comparison are cast to, not as the type of a result.
 ///
 /// Used by [`comparison_coercion`]. Other contexts, such as
 /// [`type_union_coercion`], keep coercing to nanoseconds.
@@ -1090,15 +1114,8 @@ fn date_timestamp_comparison_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
 ) -> Option<DataType> {
-    use arrow::datatypes::DataType::*;
-
-    match (lhs_type, rhs_type) {
-        (Timestamp(unit, _), Date32) | (Date32, Timestamp(unit, _)) => {
-            Some(Timestamp(*unit, None))
-        }
-        (Timestamp(unit, _), Date64) | (Date64, Timestamp(unit, _)) => {
-            Some(Timestamp(timeunit_coercion(unit, &Millisecond), None))
-        }
+    match date_timestamp_value_coercion(lhs_type, rhs_type)? {
+        DataType::Timestamp(unit, _) => Some(DataType::Timestamp(unit, None)),
         _ => None,
     }
 }

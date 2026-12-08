@@ -9,7 +9,7 @@ use arrow::{
         Array, ArrayRef, Date32Array, Date64Array, NullArray, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
     },
-    compute::{CastOptions, kernels, max, min},
+    compute::{CastOptions, max, min},
     datatypes::{DataType, TimeUnit},
     util::pretty::pretty_format_columns,
 };
@@ -19,8 +19,8 @@ use datafusion_common::{
     format::DEFAULT_CAST_OPTIONS,
     internal_err,
     scalar::{
-        date_to_timestamp_multiplier, ensure_timestamp_in_bounds,
-        timestamp_to_timestamp_multiplier,
+        cast_array_with_options, date_to_timestamp_multiplier,
+        ensure_timestamp_in_bounds, timestamp_to_timestamp_multiplier,
     },
 };
 use std::fmt;
@@ -315,11 +315,7 @@ fn cast_array_by_name(
         if !cast_options.safe {
             ensure_temporal_array_timestamp_bounds(array, cast_type)?;
         }
-        Ok(kernels::cast::cast_with_options(
-            array,
-            cast_type,
-            cast_options,
-        )?)
+        cast_array_with_options(array.as_ref(), cast_type, cast_options)
     }
 }
 
@@ -782,5 +778,47 @@ mod tests {
             .downcast_ref::<TimestampNanosecondArray>()
             .expect("expected TimestampNanosecondArray");
         assert!(array.is_null(0));
+    }
+
+    #[test]
+    fn cast_date_to_zoned_timestamp_at_midnight_dst_transition() {
+        // America/Havana skips midnight on 2024-03-10 and repeats it on 2024-11-03.
+        // The first instant of the day is the first one after the gap and the
+        // earlier of the two, for a literal as well as for an array.
+        let to_type =
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("America/Havana")));
+        // 2024-03-09, 2024-03-10, 2024-11-03 and 2024-11-04
+        let dates = [19791, 19792, 20030, 20031];
+        // 00:00 -05:00, 01:00 -04:00, 00:00 -04:00, 00:00 -05:00
+        let micros: [i64; 4] = [
+            1_709_960_400_000_000,
+            1_710_046_800_000_000,
+            1_730_606_400_000_000,
+            1_730_696_400_000_000,
+        ];
+        let tz: Option<Arc<str>> = Some(Arc::from("America/Havana"));
+
+        let array = ColumnarValue::Array(Arc::new(Date32Array::from(dates.to_vec())));
+        let ColumnarValue::Array(cast) = array.cast_to(&to_type, None).unwrap() else {
+            panic!("expected an array");
+        };
+        let cast = cast
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(cast.values().to_vec(), micros.to_vec());
+        assert_eq!(cast.timezone(), Some("America/Havana"));
+
+        for (date, micros) in dates.iter().zip(micros) {
+            let scalar = ColumnarValue::Scalar(ScalarValue::Date32(Some(*date)));
+            let ColumnarValue::Scalar(cast) = scalar.cast_to(&to_type, None).unwrap()
+            else {
+                panic!("expected a scalar");
+            };
+            assert_eq!(
+                cast,
+                ScalarValue::TimestampMicrosecond(Some(micros), tz.clone())
+            );
+        }
     }
 }

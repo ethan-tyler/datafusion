@@ -7,7 +7,9 @@ use arrow::compute::kernels::zip::zip;
 use arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue, assert_or_internal_err, plan_err};
 use datafusion_expr_common::columnar_value::ColumnarValue;
-use datafusion_expr_common::type_coercion::binary::comparison_coercion;
+use datafusion_expr_common::type_coercion::binary::{
+    comparison_coercion, date_timestamp_value_coercion,
+};
 use std::sync::Arc;
 
 pub(super) trait GreatestLeastOperator {
@@ -114,7 +116,11 @@ pub(super) fn find_coerced_type<Op: GreatestLeastOperator>(
     }
     let mut coerced = data_types[0].clone();
     for dt in &data_types[1..] {
-        let Some(next) = comparison_coercion(&coerced, dt) else {
+        // The result has the type of the arguments, so a timestamp mixed with a
+        // date keeps its time zone, which comparison coercion would drop.
+        let Some(next) = date_timestamp_value_coercion(&coerced, dt)
+            .or_else(|| comparison_coercion(&coerced, dt))
+        else {
             return plan_err!("Cannot find a common type for arguments to {}", Op::NAME);
         };
         coerced = next;

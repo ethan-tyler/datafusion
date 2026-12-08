@@ -141,6 +141,7 @@ impl ScalarUDFImpl for GreatestFunc {
 mod test {
     use crate::core;
     use arrow::datatypes::DataType;
+    use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Second};
     use datafusion_expr::ScalarUDFImpl;
 
     #[test]
@@ -152,6 +153,42 @@ mod test {
         assert_eq!(
             return_type,
             vec![DataType::Decimal128(11, 4), DataType::Decimal128(11, 4)]
+        );
+    }
+
+    #[test]
+    fn test_greatest_timestamp_with_date_keeps_time_zone() {
+        let greatest = core::greatest::GreatestFunc::new();
+        for tz in [None, Some("UTC"), Some("+05:30"), Some("America/New_York")] {
+            let timestamp = DataType::Timestamp(Microsecond, tz.map(Into::into));
+            for (date, unit) in [
+                (DataType::Date32, Microsecond),
+                (DataType::Date64, Microsecond),
+            ] {
+                let expected = DataType::Timestamp(unit, tz.map(Into::into));
+                for args in [
+                    [timestamp.clone(), date.clone()],
+                    [date.clone(), timestamp.clone()],
+                ] {
+                    assert_eq!(
+                        greatest.coerce_types(&args).unwrap(),
+                        vec![expected.clone(); 2]
+                    );
+                }
+            }
+        }
+
+        // `Date64` counts milliseconds, so seconds are widened to hold it
+        let seconds = DataType::Timestamp(Second, Some("UTC".into()));
+        assert_eq!(
+            greatest
+                .coerce_types(&[seconds.clone(), DataType::Date64])
+                .unwrap(),
+            vec![DataType::Timestamp(Millisecond, Some("UTC".into())); 2]
+        );
+        assert_eq!(
+            greatest.coerce_types(&[seconds, DataType::Date32]).unwrap(),
+            vec![DataType::Timestamp(Second, Some("UTC".into())); 2]
         );
     }
 }

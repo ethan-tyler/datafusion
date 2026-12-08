@@ -46,6 +46,7 @@ use crate::scalar::consts::{
 };
 use crate::utils::SingleRowListArrayBuilder;
 use crate::{_internal_datafusion_err, arrow_datafusion_err};
+use arrow::array::temporal_conversions::as_datetime;
 use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayData, ArrayDataBuilder, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType,
@@ -83,6 +84,7 @@ use arrow::datatypes::{
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type, UnionFields,
     UnionMode, i256, validate_decimal_precision_and_scale,
 };
+use arrow::error::ArrowError;
 use arrow::util::display::{ArrayFormatter, FormatOptions, array_value_to_string};
 use cache::{get_or_create_cached_key_array, get_or_create_cached_null_array};
 use chrono::{Duration, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone};
@@ -110,37 +112,141 @@ const NANOS_PER_MILLISECOND: i64 = 1_000_000;
 ///
 /// [RFC 5545 §3.3.5]: https://datatracker.ietf.org/doc/html/rfc5545#section-3.3.5
 fn first_instant_of_date(date: NaiveDate, tz: Option<&Tz>) -> Option<NaiveDateTime> {
-    let midnight = date.and_hms_opt(0, 0, 0)?;
+    local_datetime_to_utc(date.and_hms_opt(0, 0, 0)?, tz)
+}
+
+/// Returns the instant of the local time `local` in `tz` (UTC if `tz` is
+/// `None`) as a UTC [`NaiveDateTime`], following the [RFC 5545 §3.3.5]
+/// convention described at [`first_instant_of_date`]: a time that occurs twice
+/// is the earlier instant, and one that does not exist is moved forward by the
+/// length of the gap.
+///
+/// [RFC 5545 §3.3.5]: https://datatracker.ietf.org/doc/html/rfc5545#section-3.3.5
+fn local_datetime_to_utc(local: NaiveDateTime, tz: Option<&Tz>) -> Option<NaiveDateTime> {
     let Some(tz) = tz else {
-        return Some(midnight);
+        return Some(local);
     };
-    match tz.from_local_datetime(&midnight) {
+    match tz.from_local_datetime(&local) {
         LocalResult::Single(dt) => Some(dt.naive_utc()),
         LocalResult::Ambiguous(earliest, _) => Some(earliest.naive_utc()),
         LocalResult::None => {
-            // Midnight falls in a gap, so the first instant of the day is the
-            // instant of the transition itself. To find it we need the UTC
-            // offset that was in effect just before the transition to follow
-            // the RFC convention.
+            // `local` falls in a gap, so it is moved forward by the length of the
+            // gap. To find that we need the UTC offset that was in effect just
+            // before the transition. For midnight the result is the first
+            // instant of the day, which is the instant of the transition itself.
             //
-            // `midnight` is a local time, but here it is deliberately treated
+            // `local` is a local time, but here it is deliberately treated
             // as if it were UTC: we only need *some* UTC instant that is before
             // the transition and after any earlier transition, and the exact
             // value does not matter.
             //
             // Read as UTC, the transition instant is within |offset| < 1 day of
-            // `midnight`, so `midnight` minus one day is guaranteed to fall
+            // `local`, so `local` minus one day is guaranteed to fall
             // before it. This assumes that transitions are separated by more
             // than two days, so subtracting a day does not cross an earlier
             // one.
-            let probe = midnight.checked_sub_signed(Duration::days(1))?;
+            let probe = local.checked_sub_signed(Duration::days(1))?;
             let offset_before = tz.offset_from_utc_datetime(&probe).fix();
-            let transition = midnight.checked_sub_offset(offset_before)?;
-            // Sanity check: the transition must land on or after local midnight
-            (tz.from_utc_datetime(&transition).naive_local() >= midnight)
+            let transition = local.checked_sub_offset(offset_before)?;
+            // Sanity check: the transition must land on or after the local time
+            (tz.from_utc_datetime(&transition).naive_local() >= local)
                 .then_some(transition)
         }
     }
+}
+
+/// Casts `array` to `to_type` like [`cast_with_options`], except that a `Date32` or
+/// `Date64` array cast to a timestamp with a time zone is read as local midnight in that
+/// zone with the convention of [`ScalarValue::try_from_date`]: the first instant after a
+/// gap, the earlier instant of an overlap.
+///
+/// With Arrow 60.1.0 a midnight that does not exist is already moved forward to the first
+/// instant after the gap, so that case is the same as Arrow's. A midnight that happens
+/// twice is where they differ: Arrow picks the later instant, this function the earlier
+/// one (America/Havana on 2024-11-03: `00:00 -04:00`, not `00:00 -05:00`).
+///
+/// Where it is used: a cast of a literal ([`ScalarValue::cast_to_with_options`]), a cast
+/// of an array (`ColumnarValue::cast_to`), and the bounds of a cast
+/// (`Interval::cast_to`), so that constant folding, execution and interval analysis give
+/// the same instant for a top-level `Date32`/`Date64` value.
+///
+/// It does not apply to dates inside a nested type. A list, struct, map or dictionary of
+/// dates cast to the same type of zoned timestamps goes to Arrow, directly or through
+/// `nested_struct::cast_column`, and gets Arrow's later instant of an overlap. Constant
+/// folding and execution both cast it with Arrow, so they agree with each other.
+pub fn cast_array_with_options(
+    array: &dyn Array,
+    to_type: &DataType,
+    cast_options: &CastOptions<'_>,
+) -> Result<ArrayRef> {
+    if let (DataType::Date32 | DataType::Date64, DataType::Timestamp(unit, Some(tz_name))) =
+        (array.data_type(), to_type)
+        && let Ok(tz) = tz_name.parse::<Tz>()
+    {
+        // The date as a timestamp without a time zone, as Arrow does it, which
+        // is the local time, then the zone
+        let local =
+            cast_with_options(array, &DataType::Timestamp(*unit, None), cast_options)?;
+        return match unit {
+            TimeUnit::Second => local_timestamps_to_zone::<TimestampSecondType>(
+                &local,
+                &tz,
+                tz_name,
+                cast_options,
+            ),
+            TimeUnit::Millisecond => {
+                local_timestamps_to_zone::<TimestampMillisecondType>(
+                    &local,
+                    &tz,
+                    tz_name,
+                    cast_options,
+                )
+            }
+            TimeUnit::Microsecond => {
+                local_timestamps_to_zone::<TimestampMicrosecondType>(
+                    &local,
+                    &tz,
+                    tz_name,
+                    cast_options,
+                )
+            }
+            TimeUnit::Nanosecond => local_timestamps_to_zone::<TimestampNanosecondType>(
+                &local,
+                &tz,
+                tz_name,
+                cast_options,
+            ),
+        };
+    }
+    Ok(cast_with_options(array, to_type, cast_options)?)
+}
+
+/// Reads the timestamps of `local` as local time in `tz` and returns them as
+/// instants with that time zone, see [`cast_array_with_options`].
+fn local_timestamps_to_zone<T: ArrowTimestampType>(
+    local: &ArrayRef,
+    tz: &Tz,
+    tz_name: &Arc<str>,
+    cast_options: &CastOptions<'_>,
+) -> Result<ArrayRef> {
+    let to_instant = |value: i64| -> Option<i64> {
+        let local = as_datetime::<T>(value)?;
+        T::from_naive_datetime(local_datetime_to_utc(local, Some(tz))?, None)
+    };
+    let local = local.as_primitive::<T>();
+    let instants: PrimitiveArray<T> = if cast_options.safe {
+        local.unary_opt(to_instant)
+    } else {
+        local.try_unary(|value| {
+            to_instant(value).ok_or_else(|| {
+                ArrowError::CastError(format!(
+                    "Cannot convert the local time {value} to {} in time zone {tz_name}",
+                    T::DATA_TYPE
+                ))
+            })
+        })?
+    };
+    Ok(Arc::new(instants.with_timezone(Arc::clone(tz_name))))
 }
 
 /// Returns the multiplier that converts the input date representation into the
@@ -4649,7 +4755,7 @@ impl ScalarValue {
         ) {
             crate::nested_struct::cast_column(&scalar_array, target_type, cast_options)?
         } else {
-            cast_with_options(&scalar_array, target_type, cast_options)?
+            cast_array_with_options(&scalar_array, target_type, cast_options)?
         };
 
         ScalarValue::try_from_array(&cast_arr, 0)
@@ -6302,6 +6408,212 @@ mod tests {
             ScalarValue::try_from_date(date, &ty),
             Some(ts("2024-11-04T00:00:00-05:00"))
         );
+    }
+
+    /// The instants, in seconds, of the first instant of 2024-03-09 (an ordinary day),
+    /// 2024-03-10 (midnight skipped) and 2024-11-03 (midnight twice) in
+    /// America/Havana, and of 2024-11-04
+    fn havana_dst_dates() -> (Vec<i32>, Vec<i64>) {
+        let days = |y, m, d| {
+            Date32Type::from_naive_date(NaiveDate::from_ymd_opt(y, m, d).unwrap())
+        };
+        let secs = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        (
+            vec![
+                days(2024, 3, 9),
+                days(2024, 3, 10),
+                days(2024, 11, 3),
+                days(2024, 11, 4),
+            ],
+            vec![
+                secs("2024-03-09T00:00:00-05:00"),
+                // the first instant after the gap: 01:00 -04:00, not 00:00 -04:00
+                secs("2024-03-10T01:00:00-04:00"),
+                // the earlier of the two midnights
+                secs("2024-11-03T00:00:00-04:00"),
+                secs("2024-11-04T00:00:00-05:00"),
+            ],
+        )
+    }
+
+    #[test]
+    fn cast_date_to_zoned_timestamp_dst_at_midnight_scalar_and_array() {
+        use arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, TimestampSecondArray,
+        };
+        let tz: Arc<str> = Arc::from("America/Havana");
+        let (days, instants) = havana_dst_dates();
+        let options = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+
+        // The array of `Date32`, then of `Date64`, in every unit
+        let date32: ArrayRef = Arc::new(Date32Array::from(
+            days.iter()
+                .map(|d| Some(*d))
+                .chain([None])
+                .collect::<Vec<_>>(),
+        ));
+        let date64: ArrayRef = Arc::new(Date64Array::from(
+            days.iter()
+                .map(|d| Some(i64::from(*d) * MILLIS_PER_DAY))
+                .chain([None])
+                .collect::<Vec<_>>(),
+        ));
+        for array in [&date32, &date64] {
+            for (unit, per_second) in [
+                (TimeUnit::Second, 1),
+                (TimeUnit::Millisecond, 1_000),
+                (TimeUnit::Microsecond, 1_000_000),
+                (TimeUnit::Nanosecond, 1_000_000_000),
+            ] {
+                let to_type = DataType::Timestamp(unit, Some(Arc::clone(&tz)));
+                let cast =
+                    cast_array_with_options(array.as_ref(), &to_type, &options).unwrap();
+                assert_eq!(cast.data_type(), &to_type);
+                let expected: Vec<Option<i64>> = instants
+                    .iter()
+                    .map(|s| Some(s * per_second))
+                    .chain([None])
+                    .collect();
+                let actual: Vec<Option<i64>> = match unit {
+                    TimeUnit::Second => cast
+                        .as_any()
+                        .downcast_ref::<TimestampSecondArray>()
+                        .unwrap()
+                        .iter()
+                        .collect(),
+                    TimeUnit::Millisecond => cast
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap()
+                        .iter()
+                        .collect(),
+                    TimeUnit::Microsecond => cast
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .unwrap()
+                        .iter()
+                        .collect(),
+                    TimeUnit::Nanosecond => cast
+                        .as_any()
+                        .downcast_ref::<TimestampNanosecondArray>()
+                        .unwrap()
+                        .iter()
+                        .collect(),
+                };
+                assert_eq!(actual, expected, "{:?} to {to_type}", array.data_type());
+
+                // `safe` gives the same instants
+                let safe = cast_array_with_options(
+                    array.as_ref(),
+                    &to_type,
+                    &CastOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(&safe, &cast);
+            }
+        }
+
+        // A literal, which is what constant folding evaluates, agrees with the array
+        for (day, instant) in days.iter().zip(&instants) {
+            let ty = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&tz)));
+            assert_eq!(
+                ScalarValue::Date32(Some(*day)).cast_to(&ty).unwrap(),
+                ScalarValue::TimestampMicrosecond(
+                    Some(instant * 1_000_000),
+                    Some(Arc::clone(&tz))
+                )
+            );
+            assert_eq!(
+                ScalarValue::Date64(Some(i64::from(*day) * MILLIS_PER_DAY))
+                    .cast_to(&ty)
+                    .unwrap(),
+                ScalarValue::TimestampMicrosecond(
+                    Some(instant * 1_000_000),
+                    Some(Arc::clone(&tz))
+                )
+            );
+            // and with `ScalarValue::try_from_date`, the policy it follows
+            let date = NaiveDate::from_num_days_from_ce_opt(day + 719_163).unwrap();
+            assert_eq!(
+                ScalarValue::try_from_date(date, &ty),
+                Some(ScalarValue::TimestampMicrosecond(
+                    Some(instant * 1_000_000),
+                    Some(Arc::clone(&tz))
+                ))
+            );
+        }
+        assert_eq!(
+            ScalarValue::Date32(None)
+                .cast_to(&DataType::Timestamp(
+                    TimeUnit::Microsecond,
+                    Some(Arc::clone(&tz))
+                ))
+                .unwrap(),
+            ScalarValue::TimestampMicrosecond(None, Some(Arc::clone(&tz)))
+        );
+    }
+
+    #[test]
+    fn cast_date_to_zoned_timestamp_is_unchanged_without_dst() {
+        // UTC, a fixed offset and a named zone without a transition at midnight
+        // give local midnight, as Arrow does
+        let days =
+            Date32Type::from_naive_date(NaiveDate::from_ymd_opt(2024, 3, 10).unwrap());
+        for (tz, offset_hours) in [("UTC", 0), ("+05:30", 5), ("America/New_York", -4)] {
+            let ty = DataType::Timestamp(TimeUnit::Second, Some(Arc::from(tz)));
+            let expected = i64::from(days) * 86_400
+                - match tz {
+                    "+05:30" => 5 * 3600 + 1800,
+                    // New York is in daylight time from 2:00 on 2024-03-10: midnight is -05:00
+                    "America/New_York" => -5 * 3600,
+                    _ => offset_hours * 3600,
+                };
+            let cast = ScalarValue::Date32(Some(days)).cast_to(&ty).unwrap();
+            assert_eq!(
+                cast,
+                ScalarValue::TimestampSecond(Some(expected), Some(Arc::from(tz))),
+                "{tz}"
+            );
+            // What Arrow gives
+            let arrow = cast_with_options(
+                &Date32Array::from(vec![days]),
+                &ty,
+                &CastOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                ScalarValue::try_from_array(&arrow, 0).unwrap(),
+                cast,
+                "{tz}"
+            );
+        }
+    }
+
+    #[test]
+    fn cast_date_to_zoned_timestamp_out_of_range() {
+        // 9999-12-31 does not fit nanoseconds: null when `safe`, an error otherwise,
+        // as Arrow does
+        let days =
+            Date32Type::from_naive_date(NaiveDate::from_ymd_opt(9999, 12, 31).unwrap());
+        let ty =
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("America/Havana")));
+        let array = Date32Array::from(vec![days]);
+        let safe = cast_array_with_options(&array, &ty, &CastOptions::default()).unwrap();
+        assert!(safe.is_null(0));
+        let strict = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        assert!(cast_array_with_options(&array, &ty, &strict).is_err());
+        // and in microseconds it fits
+        let ty =
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("America/Havana")));
+        let cast = cast_array_with_options(&array, &ty, &strict).unwrap();
+        assert!(!cast.is_null(0));
     }
 
     #[test]

@@ -2366,6 +2366,89 @@ mod tests {
         assert!(!CastExpr::check_bigger_cast(&Int64, &UInt64));
         assert!(!CastExpr::check_bigger_cast(&Int8, &UInt16));
     }
+
+    /// `evaluate_bounds` (optimizer and pruning, via `Interval::cast_to`) must give the
+    /// instant `evaluate` gives for a `DATE` cast to a timestamp with a time zone, also
+    /// when its midnight is skipped (2024-03-10) or happens twice (2024-11-03) in
+    /// America/Havana: the first instant after the gap and the earlier instant.
+    #[test]
+    fn cast_date_to_zoned_timestamp_bounds_agree_with_evaluate() -> Result<()> {
+        use crate::expressions::Literal;
+        use arrow::array::RecordBatch;
+        use datafusion_common::ScalarValue;
+
+        let tz: Arc<str> = Arc::from("America/Havana");
+        // 2024-03-09, 2024-03-10, 2024-11-03, 2024-11-04, in days and as the seconds of
+        // 00:00 -05:00, 01:00 -04:00 (the gap), 00:00 -04:00 (the earlier midnight) and
+        // 00:00 -05:00
+        let cases = [
+            (19791_i32, 1_709_960_400_i64),
+            (19792, 1_710_046_800),
+            (20030, 1_730_606_400),
+            (20031, 1_730_696_400),
+        ];
+        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+        ] {
+            let per_second = match unit {
+                TimeUnit::Second => 1,
+                TimeUnit::Millisecond => 1_000,
+                _ => 1_000_000,
+            };
+            let to_type = Timestamp(unit, Some(Arc::clone(&tz)));
+            let timestamp = |seconds: i64| match unit {
+                TimeUnit::Second => {
+                    ScalarValue::TimestampSecond(Some(seconds), Some(Arc::clone(&tz)))
+                }
+                TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(
+                    Some(seconds * per_second),
+                    Some(Arc::clone(&tz)),
+                ),
+                _ => ScalarValue::TimestampMicrosecond(
+                    Some(seconds * per_second),
+                    Some(Arc::clone(&tz)),
+                ),
+            };
+            for (days, seconds) in cases {
+                for date in [
+                    ScalarValue::Date32(Some(days)),
+                    ScalarValue::Date64(Some(i64::from(days) * 86_400_000)),
+                ] {
+                    let cast = CastExpr::new(
+                        Arc::new(Literal::new(date.clone())),
+                        to_type.clone(),
+                        None,
+                    );
+                    let ColumnarValue::Scalar(evaluated) = cast.evaluate(&batch)? else {
+                        panic!("a literal is evaluated to a scalar");
+                    };
+                    assert_eq!(evaluated, timestamp(seconds), "evaluate {date:?}");
+
+                    // a singleton interval
+                    let bounds = cast.evaluate_bounds(&[&Interval::from(&date)])?;
+                    assert_eq!(bounds.lower(), &evaluated, "lower of {date:?}");
+                    assert_eq!(bounds.upper(), &evaluated, "upper of {date:?}");
+                }
+            }
+
+            // an interval of dates: each end is cast as `evaluate` does
+            let cast = CastExpr::new(
+                Arc::new(Literal::new(ScalarValue::Date32(Some(0)))),
+                to_type.clone(),
+                None,
+            );
+            let bounds = cast.evaluate_bounds(&[&Interval::try_new(
+                ScalarValue::Date32(Some(19792)),
+                ScalarValue::Date32(Some(20030)),
+            )?])?;
+            assert_eq!(bounds.lower(), &timestamp(1_710_046_800));
+            assert_eq!(bounds.upper(), &timestamp(1_730_606_400));
+        }
+        Ok(())
+    }
 }
 
 /// Tests for the `try_to_proto` / `try_from_proto` hooks.
