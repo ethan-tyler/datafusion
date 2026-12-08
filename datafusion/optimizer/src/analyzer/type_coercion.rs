@@ -3974,9 +3974,19 @@ mod test {
         assert_eq!(original, finer());
         assert_eq!(truncated, cast(finer(), micros.clone()));
 
+        // A cast to a unit other than nanoseconds is an explicit `TIMESTAMP(0 | 3 | 6)`
+        // or the unqualified `TIMESTAMP` of a session whose
+        // `datafusion.execution.default_timestamp_unit` is not `ns`. The two are
+        // the same expression, so neither is retargeted: the literal keeps
+        // the unit the user wrote or configured, and the other side is cast up
+        let seconds = DataType::Timestamp(TimeUnit::Second, None);
+        let micros_cast =
+            cast(string(), DataType::Timestamp(TimeUnit::Microsecond, None));
+
         // A nanosecond column, a string that does not parse, other types and
         // other expressions are left alone
         let others = [
+            (micros_cast, &seconds),
             (string(), &nanos),
             (lit("not a timestamp"), &micros),
             (string(), &Utf8),

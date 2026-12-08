@@ -1,0 +1,4230 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+##########
+## datafusion.execution.default_timestamp_unit
+##
+## The unit of a `TIMESTAMP` or `TIMESTAMPTZ` written without a precision, and
+## of `CAST(x AS TIMESTAMP)`. The default, `ns`, cannot hold the sentinel dates
+## `0001-01-01` and `9999-12-31`; `us` can, as `TIMESTAMP(6)` does.
+##
+## An explicit precision, `TIMESTAMP(0 | 3 | 6 | 9)`, and the suffixed
+## `to_timestamp_seconds | millis | micros | nanos` are never affected.
+##
+## Related: https://github.com/apache/datafusion/issues/27995
+##########
+
+statement ok
+RESET datafusion.execution.time_zone
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit
+
+##########
+## The setting
+##########
+
+query TT
+SHOW datafusion.execution.default_timestamp_unit;
+----
+datafusion.execution.default_timestamp_unit ns
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+query TT
+SHOW datafusion.execution.default_timestamp_unit;
+----
+datafusion.execution.default_timestamp_unit us
+
+# Any case
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'MS';
+
+query TT
+SHOW datafusion.execution.default_timestamp_unit;
+----
+datafusion.execution.default_timestamp_unit ms
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'S';
+
+query TT
+SHOW datafusion.execution.default_timestamp_unit;
+----
+datafusion.execution.default_timestamp_unit s
+
+# An invalid value is rejected and leaves the setting as it was
+statement error Invalid time unit: microsecond
+SET datafusion.execution.default_timestamp_unit = 'microsecond';
+
+statement error Invalid time unit: µs
+SET datafusion.execution.default_timestamp_unit = 'µs';
+
+statement error Invalid time unit: 6
+SET datafusion.execution.default_timestamp_unit = '6';
+
+query TT
+SHOW datafusion.execution.default_timestamp_unit;
+----
+datafusion.execution.default_timestamp_unit s
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+query TT
+SHOW datafusion.execution.default_timestamp_unit;
+----
+datafusion.execution.default_timestamp_unit ns
+
+##########
+## The sentinel tables: `valid_to` is a Timestamp(µs), with a time zone and without
+##########
+
+statement ok
+CREATE TABLE dim_utc AS SELECT * FROM (VALUES
+  (1::BIGINT, arrow_cast(-62135596800000000, 'Timestamp(Microsecond, Some("UTC"))'), arrow_cast(253402214400000000, 'Timestamp(Microsecond, Some("UTC"))'), DATE '9999-12-31'),
+  (2::BIGINT, arrow_cast(946684800000000, 'Timestamp(Microsecond, Some("UTC"))'), arrow_cast(NULL, 'Timestamp(Microsecond, Some("UTC"))'), DATE '2000-01-01'),
+  (3::BIGINT, arrow_cast(946684800000000, 'Timestamp(Microsecond, Some("UTC"))'), arrow_cast(946771200000000, 'Timestamp(Microsecond, Some("UTC"))'), DATE '2000-01-02'),
+  (4::BIGINT, arrow_cast(253402214400000000, 'Timestamp(Microsecond, Some("UTC"))'), arrow_cast(-62135596800000000, 'Timestamp(Microsecond, Some("UTC"))'), DATE '0001-01-01')
+) AS v(id, valid_from, valid_to, d);
+
+statement ok
+CREATE TABLE dim_naive AS SELECT * FROM (VALUES
+  (1::BIGINT, arrow_cast(-62135596800000000, 'Timestamp(Microsecond, None)'), arrow_cast(253402214400000000, 'Timestamp(Microsecond, None)'), DATE '9999-12-31'),
+  (2::BIGINT, arrow_cast(946684800000000, 'Timestamp(Microsecond, None)'), arrow_cast(NULL, 'Timestamp(Microsecond, None)'), DATE '2000-01-01'),
+  (3::BIGINT, arrow_cast(946684800000000, 'Timestamp(Microsecond, None)'), arrow_cast(946771200000000, 'Timestamp(Microsecond, None)'), DATE '2000-01-02'),
+  (4::BIGINT, arrow_cast(253402214400000000, 'Timestamp(Microsecond, None)'), arrow_cast(-62135596800000000, 'Timestamp(Microsecond, None)'), DATE '0001-01-01')
+) AS v(id, valid_from, valid_to, d);
+
+##########
+## With the default, `ns`, the sentinels still do not fit, exactly as before
+##########
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+# coalesce
+statement error Overflow converting 9999-12-31 00:00:00 to Nanosecond
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+
+# case_searched
+statement error Overflow converting 9999-12-31 00:00:00 to Nanosecond
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN TIMESTAMP '9999-12-31 00:00:00' ELSE valid_to END AS v FROM dim_utc) ORDER BY id;
+
+# projection_alone
+statement error Overflow converting 9999-12-31 00:00:00 to Nanosecond
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '9999-12-31 00:00:00' AS v);
+
+# values
+statement error Overflow converting 9999-12-31 00:00:00 to Nanosecond
+SELECT v, arrow_typeof(v) AS t FROM (VALUES (TIMESTAMP '9999-12-31 00:00:00')) AS t(v);
+
+# union_all
+statement error Overflow converting 9999-12-31 00:00:00 to Nanosecond
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_utc UNION ALL SELECT TIMESTAMP '9999-12-31 00:00:00' AS v) ORDER BY v NULLS LAST;
+
+# greatest
+statement error Overflow converting 9999-12-31 00:00:00 to Nanosecond
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+
+statement error Overflow converting 0001-01-01 00:00:00 to Nanosecond
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_naive) ORDER BY id;
+
+# What already worked still does: a comparison takes the unit of the column
+query I
+SELECT id FROM dim_utc WHERE valid_to = TIMESTAMP '9999-12-31 00:00:00' ORDER BY id;
+----
+1
+
+# The explicit precision works with the default and with any other
+query IPT
+SELECT id, v, arrow_typeof(v) FROM (SELECT id, COALESCE(valid_to, TIMESTAMP(6) '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+##########
+## `us`: the sentinel shapes give the results and types of TIMESTAMP(6)
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# TIMESTAMP: dim_utc, 9999-12-31
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# coalesce_filter
+query I
+SELECT id FROM dim_utc WHERE COALESCE(valid_to, TIMESTAMP '9999-12-31 00:00:00') >= TIMESTAMP '2000-01-01 00:00:00' ORDER BY id;
+----
+1
+2
+3
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN TIMESTAMP '9999-12-31 00:00:00' ELSE valid_to END AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# case_simple
+query IT
+SELECT id, CASE valid_to WHEN TIMESTAMP '9999-12-31 00:00:00' THEN 'match' ELSE 'other' END AS v FROM dim_utc ORDER BY id;
+----
+1 match
+2 other
+3 other
+4 other
+
+# projection_alone
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '9999-12-31 00:00:00' AS v);
+----
+9999-12-31T00:00:00 Timestamp(µs)
+
+# projection_columns
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, TIMESTAMP '9999-12-31 00:00:00' AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 9999-12-31T00:00:00 Timestamp(µs)
+4 9999-12-31T00:00:00 Timestamp(µs)
+
+# arithmetic
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '9999-12-31 00:00:00' - INTERVAL '1 day' AS v);
+----
+9999-12-30T00:00:00 Timestamp(µs)
+
+# date_trunc
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT date_trunc('day', TIMESTAMP '9999-12-31 00:00:00') AS v);
+----
+9999-12-31T00:00:00 Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+4 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_utc UNION ALL SELECT TIMESTAMP '9999-12-31 00:00:00' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+NULL Timestamp(µs, "UTC")
+
+# values
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (VALUES (TIMESTAMP '9999-12-31 00:00:00')) AS t(v);
+----
+9999-12-31T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = TIMESTAMP '9999-12-31 00:00:00' AS v FROM dim_utc;
+----
+true
+
+# compare_eq
+query I
+SELECT id FROM dim_utc WHERE valid_to = TIMESTAMP '9999-12-31 00:00:00' ORDER BY id;
+----
+1
+
+# compare_between
+query I
+SELECT id FROM dim_utc WHERE valid_to BETWEEN TIMESTAMP '0001-01-01 00:00:00' AND TIMESTAMP '9999-12-31 00:00:00' ORDER BY id;
+----
+1
+3
+4
+
+# compare_in
+query I
+SELECT id FROM dim_utc WHERE valid_to IN (TIMESTAMP '9999-12-31 00:00:00') ORDER BY id;
+----
+1
+
+# compare_string
+query I
+SELECT id FROM dim_utc WHERE valid_to = '9999-12-31 00:00:00' ORDER BY id;
+----
+1
+
+# join_literal
+query I
+SELECT a.id FROM dim_utc a JOIN dim_utc b ON a.id = b.id AND a.valid_to = TIMESTAMP '9999-12-31 00:00:00' ORDER BY a.id;
+----
+1
+
+# join_ns_cte
+query I
+WITH b AS (SELECT TIMESTAMP '9999-12-31 00:00:00' AS valid_to) SELECT a.id FROM dim_utc a JOIN b ON a.valid_to = b.valid_to ORDER BY a.id;
+----
+1
+
+# TIMESTAMP: dim_utc, 0001-01-01
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# coalesce_filter
+query I
+SELECT id FROM dim_utc WHERE COALESCE(valid_to, TIMESTAMP '0001-01-01 00:00:00') >= TIMESTAMP '2000-01-01 00:00:00' ORDER BY id;
+----
+1
+3
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN TIMESTAMP '0001-01-01 00:00:00' ELSE valid_to END AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# case_simple
+query IT
+SELECT id, CASE valid_to WHEN TIMESTAMP '0001-01-01 00:00:00' THEN 'match' ELSE 'other' END AS v FROM dim_utc ORDER BY id;
+----
+1 other
+2 other
+3 other
+4 match
+
+# projection_alone
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '0001-01-01 00:00:00' AS v);
+----
+0001-01-01T00:00:00 Timestamp(µs)
+
+# projection_columns
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, TIMESTAMP '0001-01-01 00:00:00' AS v FROM dim_utc) ORDER BY id;
+----
+1 0001-01-01T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 0001-01-01T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# arithmetic
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '0001-01-01 00:00:00' - INTERVAL '1 day' AS v);
+----
+0000-12-31T00:00:00 Timestamp(µs)
+
+# date_trunc
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT date_trunc('day', TIMESTAMP '0001-01-01 00:00:00') AS v);
+----
+0001-01-01T00:00:00 Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_utc) ORDER BY id;
+----
+1 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_utc UNION ALL SELECT TIMESTAMP '0001-01-01 00:00:00' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+NULL Timestamp(µs, "UTC")
+
+# values
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (VALUES (TIMESTAMP '0001-01-01 00:00:00')) AS t(v);
+----
+0001-01-01T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = TIMESTAMP '0001-01-01 00:00:00' AS v FROM dim_utc;
+----
+false
+
+# compare_eq
+query I
+SELECT id FROM dim_utc WHERE valid_to = TIMESTAMP '0001-01-01 00:00:00' ORDER BY id;
+----
+4
+
+# compare_between
+query I
+SELECT id FROM dim_utc WHERE valid_to BETWEEN TIMESTAMP '0001-01-01 00:00:00' AND TIMESTAMP '0001-01-01 00:00:00' ORDER BY id;
+----
+4
+
+# compare_in
+query I
+SELECT id FROM dim_utc WHERE valid_to IN (TIMESTAMP '0001-01-01 00:00:00') ORDER BY id;
+----
+4
+
+# compare_string
+query I
+SELECT id FROM dim_utc WHERE valid_to = '0001-01-01 00:00:00' ORDER BY id;
+----
+4
+
+# join_literal
+query I
+SELECT a.id FROM dim_utc a JOIN dim_utc b ON a.id = b.id AND a.valid_to = TIMESTAMP '0001-01-01 00:00:00' ORDER BY a.id;
+----
+4
+
+# join_ns_cte
+query I
+WITH b AS (SELECT TIMESTAMP '0001-01-01 00:00:00' AS valid_to) SELECT a.id FROM dim_utc a JOIN b ON a.valid_to = b.valid_to ORDER BY a.id;
+----
+4
+
+# TIMESTAMP: dim_naive, 9999-12-31
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# coalesce_filter
+query I
+SELECT id FROM dim_naive WHERE COALESCE(valid_to, TIMESTAMP '9999-12-31 00:00:00') >= TIMESTAMP '2000-01-01 00:00:00' ORDER BY id;
+----
+1
+2
+3
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN TIMESTAMP '9999-12-31 00:00:00' ELSE valid_to END AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# case_simple
+query IT
+SELECT id, CASE valid_to WHEN TIMESTAMP '9999-12-31 00:00:00' THEN 'match' ELSE 'other' END AS v FROM dim_naive ORDER BY id;
+----
+1 match
+2 other
+3 other
+4 other
+
+# projection_alone
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '9999-12-31 00:00:00' AS v);
+----
+9999-12-31T00:00:00 Timestamp(µs)
+
+# projection_columns
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, TIMESTAMP '9999-12-31 00:00:00' AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 9999-12-31T00:00:00 Timestamp(µs)
+4 9999-12-31T00:00:00 Timestamp(µs)
+
+# arithmetic
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '9999-12-31 00:00:00' - INTERVAL '1 day' AS v);
+----
+9999-12-30T00:00:00 Timestamp(µs)
+
+# date_trunc
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT date_trunc('day', TIMESTAMP '9999-12-31 00:00:00') AS v);
+----
+9999-12-31T00:00:00 Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 9999-12-31T00:00:00 Timestamp(µs)
+4 9999-12-31T00:00:00 Timestamp(µs)
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, TIMESTAMP '9999-12-31 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_naive UNION ALL SELECT TIMESTAMP '9999-12-31 00:00:00' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00 Timestamp(µs)
+2000-01-02T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+NULL Timestamp(µs)
+
+# values
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (VALUES (TIMESTAMP '9999-12-31 00:00:00')) AS t(v);
+----
+9999-12-31T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = TIMESTAMP '9999-12-31 00:00:00' AS v FROM dim_naive;
+----
+true
+
+# compare_eq
+query I
+SELECT id FROM dim_naive WHERE valid_to = TIMESTAMP '9999-12-31 00:00:00' ORDER BY id;
+----
+1
+
+# compare_between
+query I
+SELECT id FROM dim_naive WHERE valid_to BETWEEN TIMESTAMP '0001-01-01 00:00:00' AND TIMESTAMP '9999-12-31 00:00:00' ORDER BY id;
+----
+1
+3
+4
+
+# compare_in
+query I
+SELECT id FROM dim_naive WHERE valid_to IN (TIMESTAMP '9999-12-31 00:00:00') ORDER BY id;
+----
+1
+
+# compare_string
+query I
+SELECT id FROM dim_naive WHERE valid_to = '9999-12-31 00:00:00' ORDER BY id;
+----
+1
+
+# join_literal
+query I
+SELECT a.id FROM dim_naive a JOIN dim_naive b ON a.id = b.id AND a.valid_to = TIMESTAMP '9999-12-31 00:00:00' ORDER BY a.id;
+----
+1
+
+# join_ns_cte
+query I
+WITH b AS (SELECT TIMESTAMP '9999-12-31 00:00:00' AS valid_to) SELECT a.id FROM dim_naive a JOIN b ON a.valid_to = b.valid_to ORDER BY a.id;
+----
+1
+
+# TIMESTAMP: dim_naive, 0001-01-01
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# coalesce_filter
+query I
+SELECT id FROM dim_naive WHERE COALESCE(valid_to, TIMESTAMP '0001-01-01 00:00:00') >= TIMESTAMP '2000-01-01 00:00:00' ORDER BY id;
+----
+1
+3
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN TIMESTAMP '0001-01-01 00:00:00' ELSE valid_to END AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# case_simple
+query IT
+SELECT id, CASE valid_to WHEN TIMESTAMP '0001-01-01 00:00:00' THEN 'match' ELSE 'other' END AS v FROM dim_naive ORDER BY id;
+----
+1 other
+2 other
+3 other
+4 match
+
+# projection_alone
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '0001-01-01 00:00:00' AS v);
+----
+0001-01-01T00:00:00 Timestamp(µs)
+
+# projection_columns
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, TIMESTAMP '0001-01-01 00:00:00' AS v FROM dim_naive) ORDER BY id;
+----
+1 0001-01-01T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 0001-01-01T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# arithmetic
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT TIMESTAMP '0001-01-01 00:00:00' - INTERVAL '1 day' AS v);
+----
+0000-12-31T00:00:00 Timestamp(µs)
+
+# date_trunc
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT date_trunc('day', TIMESTAMP '0001-01-01 00:00:00') AS v);
+----
+0001-01-01T00:00:00 Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, TIMESTAMP '0001-01-01 00:00:00') AS v FROM dim_naive) ORDER BY id;
+----
+1 0001-01-01T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 0001-01-01T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_naive UNION ALL SELECT TIMESTAMP '0001-01-01 00:00:00' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00 Timestamp(µs)
+0001-01-01T00:00:00 Timestamp(µs)
+2000-01-02T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+NULL Timestamp(µs)
+
+# values
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (VALUES (TIMESTAMP '0001-01-01 00:00:00')) AS t(v);
+----
+0001-01-01T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = TIMESTAMP '0001-01-01 00:00:00' AS v FROM dim_naive;
+----
+false
+
+# compare_eq
+query I
+SELECT id FROM dim_naive WHERE valid_to = TIMESTAMP '0001-01-01 00:00:00' ORDER BY id;
+----
+4
+
+# compare_between
+query I
+SELECT id FROM dim_naive WHERE valid_to BETWEEN TIMESTAMP '0001-01-01 00:00:00' AND TIMESTAMP '0001-01-01 00:00:00' ORDER BY id;
+----
+4
+
+# compare_in
+query I
+SELECT id FROM dim_naive WHERE valid_to IN (TIMESTAMP '0001-01-01 00:00:00') ORDER BY id;
+----
+4
+
+# compare_string
+query I
+SELECT id FROM dim_naive WHERE valid_to = '0001-01-01 00:00:00' ORDER BY id;
+----
+4
+
+# join_literal
+query I
+SELECT a.id FROM dim_naive a JOIN dim_naive b ON a.id = b.id AND a.valid_to = TIMESTAMP '0001-01-01 00:00:00' ORDER BY a.id;
+----
+4
+
+# join_ns_cte
+query I
+WITH b AS (SELECT TIMESTAMP '0001-01-01 00:00:00' AS valid_to) SELECT a.id FROM dim_naive a JOIN b ON a.valid_to = b.valid_to ORDER BY a.id;
+----
+4
+
+##########
+## A DATE joins a timestamp in the unit and time zone of the timestamp, not in nanoseconds
+## (this holds with the default as well)
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# DATE 9999-12-31, dim_utc, with ns
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '9999-12-31' ELSE valid_to END AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_utc UNION ALL SELECT DATE '9999-12-31' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+NULL Timestamp(µs, "UTC")
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+4 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '9999-12-31' AS v FROM dim_utc;
+----
+true
+
+# compare_eq
+query I
+SELECT id FROM dim_utc WHERE valid_to = DATE '9999-12-31' ORDER BY id;
+----
+1
+
+# DATE 0001-01-01, dim_utc, with ns
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '0001-01-01' ELSE valid_to END AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_utc UNION ALL SELECT DATE '0001-01-01' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+NULL Timestamp(µs, "UTC")
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '0001-01-01' AS v FROM dim_utc;
+----
+false
+
+# compare_eq
+query I
+SELECT id FROM dim_utc WHERE valid_to = DATE '0001-01-01' ORDER BY id;
+----
+4
+
+# DATE 9999-12-31, dim_naive, with ns
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '9999-12-31' ELSE valid_to END AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_naive UNION ALL SELECT DATE '9999-12-31' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00 Timestamp(µs)
+2000-01-02T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+NULL Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 9999-12-31T00:00:00 Timestamp(µs)
+4 9999-12-31T00:00:00 Timestamp(µs)
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '9999-12-31' AS v FROM dim_naive;
+----
+true
+
+# compare_eq
+query I
+SELECT id FROM dim_naive WHERE valid_to = DATE '9999-12-31' ORDER BY id;
+----
+1
+
+# DATE 0001-01-01, dim_naive, with ns
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '0001-01-01' ELSE valid_to END AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_naive UNION ALL SELECT DATE '0001-01-01' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00 Timestamp(µs)
+0001-01-01T00:00:00 Timestamp(µs)
+2000-01-02T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+NULL Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 0001-01-01T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 0001-01-01T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '0001-01-01' AS v FROM dim_naive;
+----
+false
+
+# compare_eq
+query I
+SELECT id FROM dim_naive WHERE valid_to = DATE '0001-01-01' ORDER BY id;
+----
+4
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# DATE 9999-12-31, dim_utc, with us
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '9999-12-31' ELSE valid_to END AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_utc UNION ALL SELECT DATE '9999-12-31' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+NULL Timestamp(µs, "UTC")
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+4 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '9999-12-31') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '9999-12-31' AS v FROM dim_utc;
+----
+true
+
+# compare_eq
+query I
+SELECT id FROM dim_utc WHERE valid_to = DATE '9999-12-31' ORDER BY id;
+----
+1
+
+# DATE 0001-01-01, dim_utc, with us
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '0001-01-01' ELSE valid_to END AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_utc UNION ALL SELECT DATE '0001-01-01' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+NULL Timestamp(µs, "UTC")
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 9999-12-31T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 2000-01-02T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '0001-01-01') AS v FROM dim_utc) ORDER BY id;
+----
+1 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+2 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+3 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+4 0001-01-01T00:00:00Z Timestamp(µs, "UTC")
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '0001-01-01' AS v FROM dim_utc;
+----
+false
+
+# compare_eq
+query I
+SELECT id FROM dim_utc WHERE valid_to = DATE '0001-01-01' ORDER BY id;
+----
+4
+
+# DATE 9999-12-31, dim_naive, with us
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '9999-12-31' ELSE valid_to END AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_naive UNION ALL SELECT DATE '9999-12-31' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00 Timestamp(µs)
+2000-01-02T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+NULL Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 9999-12-31T00:00:00 Timestamp(µs)
+4 9999-12-31T00:00:00 Timestamp(µs)
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '9999-12-31') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 9999-12-31T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '9999-12-31' AS v FROM dim_naive;
+----
+true
+
+# compare_eq
+query I
+SELECT id FROM dim_naive WHERE valid_to = DATE '9999-12-31' ORDER BY id;
+----
+1
+
+# DATE 0001-01-01, dim_naive, with us
+# coalesce
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, coalesce(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# nvl
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, nvl(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# ifnull
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, ifnull(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# case_searched
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, CASE WHEN valid_to IS NULL THEN DATE '0001-01-01' ELSE valid_to END AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# union_all
+query PT
+SELECT v, arrow_typeof(v) AS t FROM (SELECT valid_to AS v FROM dim_naive UNION ALL SELECT DATE '0001-01-01' AS v) ORDER BY v NULLS LAST;
+----
+0001-01-01T00:00:00 Timestamp(µs)
+0001-01-01T00:00:00 Timestamp(µs)
+2000-01-02T00:00:00 Timestamp(µs)
+9999-12-31T00:00:00 Timestamp(µs)
+NULL Timestamp(µs)
+
+# greatest
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, greatest(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 9999-12-31T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 2000-01-02T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# least
+query IPT
+SELECT id, v, arrow_typeof(v) AS t FROM (SELECT id, least(valid_to, DATE '0001-01-01') AS v FROM dim_naive) ORDER BY id;
+----
+1 0001-01-01T00:00:00 Timestamp(µs)
+2 0001-01-01T00:00:00 Timestamp(µs)
+3 0001-01-01T00:00:00 Timestamp(µs)
+4 0001-01-01T00:00:00 Timestamp(µs)
+
+# max_compare
+query B
+SELECT max(valid_to) = DATE '0001-01-01' AS v FROM dim_naive;
+----
+false
+
+# compare_eq
+query I
+SELECT id FROM dim_naive WHERE valid_to = DATE '0001-01-01' ORDER BY id;
+----
+4
+
+##########
+## Boundaries: s, ms, µs and ns columns holding the epoch and a second either side of it
+##########
+
+statement ok
+CREATE TABLE b AS
+SELECT
+  id,
+  arrow_cast(sec, 'Timestamp(s)') AS s_col,
+  arrow_cast(sec * 1000, 'Timestamp(ms)') AS ms_col,
+  arrow_cast(sec * 1000000, 'Timestamp(µs)') AS us_col,
+  arrow_cast(sec * 1000000000, 'Timestamp(ns)') AS ns_col
+FROM (VALUES (1, -1::BIGINT), (2, 0::BIGINT), (3, 1::BIGINT)) AS t(id, sec);
+
+##### fractional boundary comparisons with ns
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# bare string, s_col, 1970-01-01 00:00:00.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1970-01-01 00:00:00.5', s_col <> '1970-01-01 00:00:00.5', s_col < '1970-01-01 00:00:00.5', s_col <= '1970-01-01 00:00:00.5', s_col > '1970-01-01 00:00:00.5', s_col >= '1970-01-01 00:00:00.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, s_col, 1970-01-01 00:00:00.5, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = s_col, '1970-01-01 00:00:00.5' <> s_col, '1970-01-01 00:00:00.5' < s_col, '1970-01-01 00:00:00.5' <= s_col, '1970-01-01 00:00:00.5' > s_col, '1970-01-01 00:00:00.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, s_col, 1969-12-31 23:59:59.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1969-12-31 23:59:59.5', s_col <> '1969-12-31 23:59:59.5', s_col < '1969-12-31 23:59:59.5', s_col <= '1969-12-31 23:59:59.5', s_col > '1969-12-31 23:59:59.5', s_col >= '1969-12-31 23:59:59.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, s_col, 1969-12-31 23:59:59.5, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = s_col, '1969-12-31 23:59:59.5' <> s_col, '1969-12-31 23:59:59.5' < s_col, '1969-12-31 23:59:59.5' <= s_col, '1969-12-31 23:59:59.5' > s_col, '1969-12-31 23:59:59.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1970-01-01 00:00:00.0005', ms_col <> '1970-01-01 00:00:00.0005', ms_col < '1970-01-01 00:00:00.0005', ms_col <= '1970-01-01 00:00:00.0005', ms_col > '1970-01-01 00:00:00.0005', ms_col >= '1970-01-01 00:00:00.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0005' = ms_col, '1970-01-01 00:00:00.0005' <> ms_col, '1970-01-01 00:00:00.0005' < ms_col, '1970-01-01 00:00:00.0005' <= ms_col, '1970-01-01 00:00:00.0005' > ms_col, '1970-01-01 00:00:00.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1969-12-31 23:59:59.0005', ms_col <> '1969-12-31 23:59:59.0005', ms_col < '1969-12-31 23:59:59.0005', ms_col <= '1969-12-31 23:59:59.0005', ms_col > '1969-12-31 23:59:59.0005', ms_col >= '1969-12-31 23:59:59.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0005' = ms_col, '1969-12-31 23:59:59.0005' <> ms_col, '1969-12-31 23:59:59.0005' < ms_col, '1969-12-31 23:59:59.0005' <= ms_col, '1969-12-31 23:59:59.0005' > ms_col, '1969-12-31 23:59:59.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1970-01-01 00:00:00.0000005', us_col <> '1970-01-01 00:00:00.0000005', us_col < '1970-01-01 00:00:00.0000005', us_col <= '1970-01-01 00:00:00.0000005', us_col > '1970-01-01 00:00:00.0000005', us_col >= '1970-01-01 00:00:00.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0000005' = us_col, '1970-01-01 00:00:00.0000005' <> us_col, '1970-01-01 00:00:00.0000005' < us_col, '1970-01-01 00:00:00.0000005' <= us_col, '1970-01-01 00:00:00.0000005' > us_col, '1970-01-01 00:00:00.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1969-12-31 23:59:59.0000005', us_col <> '1969-12-31 23:59:59.0000005', us_col < '1969-12-31 23:59:59.0000005', us_col <= '1969-12-31 23:59:59.0000005', us_col > '1969-12-31 23:59:59.0000005', us_col >= '1969-12-31 23:59:59.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0000005' = us_col, '1969-12-31 23:59:59.0000005' <> us_col, '1969-12-31 23:59:59.0000005' < us_col, '1969-12-31 23:59:59.0000005' <= us_col, '1969-12-31 23:59:59.0000005' > us_col, '1969-12-31 23:59:59.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# TIMESTAMP literal, s_col, 1970-01-01 00:00:00.5, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1970-01-01 00:00:00.5', s_col <> TIMESTAMP '1970-01-01 00:00:00.5', s_col < TIMESTAMP '1970-01-01 00:00:00.5', s_col <= TIMESTAMP '1970-01-01 00:00:00.5', s_col > TIMESTAMP '1970-01-01 00:00:00.5', s_col >= TIMESTAMP '1970-01-01 00:00:00.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# TIMESTAMP literal, s_col, 1970-01-01 00:00:00.5, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.5' = s_col, TIMESTAMP '1970-01-01 00:00:00.5' <> s_col, TIMESTAMP '1970-01-01 00:00:00.5' < s_col, TIMESTAMP '1970-01-01 00:00:00.5' <= s_col, TIMESTAMP '1970-01-01 00:00:00.5' > s_col, TIMESTAMP '1970-01-01 00:00:00.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# TIMESTAMP literal, s_col, 1969-12-31 23:59:59.5, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1969-12-31 23:59:59.5', s_col <> TIMESTAMP '1969-12-31 23:59:59.5', s_col < TIMESTAMP '1969-12-31 23:59:59.5', s_col <= TIMESTAMP '1969-12-31 23:59:59.5', s_col > TIMESTAMP '1969-12-31 23:59:59.5', s_col >= TIMESTAMP '1969-12-31 23:59:59.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# TIMESTAMP literal, s_col, 1969-12-31 23:59:59.5, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.5' = s_col, TIMESTAMP '1969-12-31 23:59:59.5' <> s_col, TIMESTAMP '1969-12-31 23:59:59.5' < s_col, TIMESTAMP '1969-12-31 23:59:59.5' <= s_col, TIMESTAMP '1969-12-31 23:59:59.5' > s_col, TIMESTAMP '1969-12-31 23:59:59.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# TIMESTAMP literal, ms_col, 1970-01-01 00:00:00.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1970-01-01 00:00:00.0005', ms_col <> TIMESTAMP '1970-01-01 00:00:00.0005', ms_col < TIMESTAMP '1970-01-01 00:00:00.0005', ms_col <= TIMESTAMP '1970-01-01 00:00:00.0005', ms_col > TIMESTAMP '1970-01-01 00:00:00.0005', ms_col >= TIMESTAMP '1970-01-01 00:00:00.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# TIMESTAMP literal, ms_col, 1970-01-01 00:00:00.0005, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.0005' = ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' <> ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' < ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' <= ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' > ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# TIMESTAMP literal, ms_col, 1969-12-31 23:59:59.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1969-12-31 23:59:59.0005', ms_col <> TIMESTAMP '1969-12-31 23:59:59.0005', ms_col < TIMESTAMP '1969-12-31 23:59:59.0005', ms_col <= TIMESTAMP '1969-12-31 23:59:59.0005', ms_col > TIMESTAMP '1969-12-31 23:59:59.0005', ms_col >= TIMESTAMP '1969-12-31 23:59:59.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# TIMESTAMP literal, ms_col, 1969-12-31 23:59:59.0005, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.0005' = ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' <> ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' < ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' <= ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' > ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# TIMESTAMP literal, us_col, 1970-01-01 00:00:00.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1970-01-01 00:00:00.0000005', us_col <> TIMESTAMP '1970-01-01 00:00:00.0000005', us_col < TIMESTAMP '1970-01-01 00:00:00.0000005', us_col <= TIMESTAMP '1970-01-01 00:00:00.0000005', us_col > TIMESTAMP '1970-01-01 00:00:00.0000005', us_col >= TIMESTAMP '1970-01-01 00:00:00.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# TIMESTAMP literal, us_col, 1970-01-01 00:00:00.0000005, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.0000005' = us_col, TIMESTAMP '1970-01-01 00:00:00.0000005' <> us_col, TIMESTAMP '1970-01-01 00:00:00.0000005' < us_col, TIMESTAMP '1970-01-01 00:00:00.0000005' <= us_col, TIMESTAMP '1970-01-01 00:00:00.0000005' > us_col, TIMESTAMP '1970-01-01 00:00:00.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# TIMESTAMP literal, us_col, 1969-12-31 23:59:59.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1969-12-31 23:59:59.0000005', us_col <> TIMESTAMP '1969-12-31 23:59:59.0000005', us_col < TIMESTAMP '1969-12-31 23:59:59.0000005', us_col <= TIMESTAMP '1969-12-31 23:59:59.0000005', us_col > TIMESTAMP '1969-12-31 23:59:59.0000005', us_col >= TIMESTAMP '1969-12-31 23:59:59.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# TIMESTAMP literal, us_col, 1969-12-31 23:59:59.0000005, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.0000005' = us_col, TIMESTAMP '1969-12-31 23:59:59.0000005' <> us_col, TIMESTAMP '1969-12-31 23:59:59.0000005' < us_col, TIMESTAMP '1969-12-31 23:59:59.0000005' <= us_col, TIMESTAMP '1969-12-31 23:59:59.0000005' > us_col, TIMESTAMP '1969-12-31 23:59:59.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+##### fractional boundary comparisons with us
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# bare string, s_col, 1970-01-01 00:00:00.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1970-01-01 00:00:00.5', s_col <> '1970-01-01 00:00:00.5', s_col < '1970-01-01 00:00:00.5', s_col <= '1970-01-01 00:00:00.5', s_col > '1970-01-01 00:00:00.5', s_col >= '1970-01-01 00:00:00.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, s_col, 1970-01-01 00:00:00.5, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = s_col, '1970-01-01 00:00:00.5' <> s_col, '1970-01-01 00:00:00.5' < s_col, '1970-01-01 00:00:00.5' <= s_col, '1970-01-01 00:00:00.5' > s_col, '1970-01-01 00:00:00.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, s_col, 1969-12-31 23:59:59.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1969-12-31 23:59:59.5', s_col <> '1969-12-31 23:59:59.5', s_col < '1969-12-31 23:59:59.5', s_col <= '1969-12-31 23:59:59.5', s_col > '1969-12-31 23:59:59.5', s_col >= '1969-12-31 23:59:59.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, s_col, 1969-12-31 23:59:59.5, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = s_col, '1969-12-31 23:59:59.5' <> s_col, '1969-12-31 23:59:59.5' < s_col, '1969-12-31 23:59:59.5' <= s_col, '1969-12-31 23:59:59.5' > s_col, '1969-12-31 23:59:59.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1970-01-01 00:00:00.0005', ms_col <> '1970-01-01 00:00:00.0005', ms_col < '1970-01-01 00:00:00.0005', ms_col <= '1970-01-01 00:00:00.0005', ms_col > '1970-01-01 00:00:00.0005', ms_col >= '1970-01-01 00:00:00.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0005' = ms_col, '1970-01-01 00:00:00.0005' <> ms_col, '1970-01-01 00:00:00.0005' < ms_col, '1970-01-01 00:00:00.0005' <= ms_col, '1970-01-01 00:00:00.0005' > ms_col, '1970-01-01 00:00:00.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1969-12-31 23:59:59.0005', ms_col <> '1969-12-31 23:59:59.0005', ms_col < '1969-12-31 23:59:59.0005', ms_col <= '1969-12-31 23:59:59.0005', ms_col > '1969-12-31 23:59:59.0005', ms_col >= '1969-12-31 23:59:59.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0005' = ms_col, '1969-12-31 23:59:59.0005' <> ms_col, '1969-12-31 23:59:59.0005' < ms_col, '1969-12-31 23:59:59.0005' <= ms_col, '1969-12-31 23:59:59.0005' > ms_col, '1969-12-31 23:59:59.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1970-01-01 00:00:00.0000005', us_col <> '1970-01-01 00:00:00.0000005', us_col < '1970-01-01 00:00:00.0000005', us_col <= '1970-01-01 00:00:00.0000005', us_col > '1970-01-01 00:00:00.0000005', us_col >= '1970-01-01 00:00:00.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0000005' = us_col, '1970-01-01 00:00:00.0000005' <> us_col, '1970-01-01 00:00:00.0000005' < us_col, '1970-01-01 00:00:00.0000005' <= us_col, '1970-01-01 00:00:00.0000005' > us_col, '1970-01-01 00:00:00.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1969-12-31 23:59:59.0000005', us_col <> '1969-12-31 23:59:59.0000005', us_col < '1969-12-31 23:59:59.0000005', us_col <= '1969-12-31 23:59:59.0000005', us_col > '1969-12-31 23:59:59.0000005', us_col >= '1969-12-31 23:59:59.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0000005' = us_col, '1969-12-31 23:59:59.0000005' <> us_col, '1969-12-31 23:59:59.0000005' < us_col, '1969-12-31 23:59:59.0000005' <= us_col, '1969-12-31 23:59:59.0000005' > us_col, '1969-12-31 23:59:59.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# TIMESTAMP literal, s_col, 1970-01-01 00:00:00.5, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1970-01-01 00:00:00.5', s_col <> TIMESTAMP '1970-01-01 00:00:00.5', s_col < TIMESTAMP '1970-01-01 00:00:00.5', s_col <= TIMESTAMP '1970-01-01 00:00:00.5', s_col > TIMESTAMP '1970-01-01 00:00:00.5', s_col >= TIMESTAMP '1970-01-01 00:00:00.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# TIMESTAMP literal, s_col, 1970-01-01 00:00:00.5, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.5' = s_col, TIMESTAMP '1970-01-01 00:00:00.5' <> s_col, TIMESTAMP '1970-01-01 00:00:00.5' < s_col, TIMESTAMP '1970-01-01 00:00:00.5' <= s_col, TIMESTAMP '1970-01-01 00:00:00.5' > s_col, TIMESTAMP '1970-01-01 00:00:00.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# TIMESTAMP literal, s_col, 1969-12-31 23:59:59.5, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1969-12-31 23:59:59.5', s_col <> TIMESTAMP '1969-12-31 23:59:59.5', s_col < TIMESTAMP '1969-12-31 23:59:59.5', s_col <= TIMESTAMP '1969-12-31 23:59:59.5', s_col > TIMESTAMP '1969-12-31 23:59:59.5', s_col >= TIMESTAMP '1969-12-31 23:59:59.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# TIMESTAMP literal, s_col, 1969-12-31 23:59:59.5, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.5' = s_col, TIMESTAMP '1969-12-31 23:59:59.5' <> s_col, TIMESTAMP '1969-12-31 23:59:59.5' < s_col, TIMESTAMP '1969-12-31 23:59:59.5' <= s_col, TIMESTAMP '1969-12-31 23:59:59.5' > s_col, TIMESTAMP '1969-12-31 23:59:59.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# TIMESTAMP literal, ms_col, 1970-01-01 00:00:00.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1970-01-01 00:00:00.0005', ms_col <> TIMESTAMP '1970-01-01 00:00:00.0005', ms_col < TIMESTAMP '1970-01-01 00:00:00.0005', ms_col <= TIMESTAMP '1970-01-01 00:00:00.0005', ms_col > TIMESTAMP '1970-01-01 00:00:00.0005', ms_col >= TIMESTAMP '1970-01-01 00:00:00.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# TIMESTAMP literal, ms_col, 1970-01-01 00:00:00.0005, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.0005' = ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' <> ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' < ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' <= ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' > ms_col, TIMESTAMP '1970-01-01 00:00:00.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# TIMESTAMP literal, ms_col, 1969-12-31 23:59:59.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1969-12-31 23:59:59.0005', ms_col <> TIMESTAMP '1969-12-31 23:59:59.0005', ms_col < TIMESTAMP '1969-12-31 23:59:59.0005', ms_col <= TIMESTAMP '1969-12-31 23:59:59.0005', ms_col > TIMESTAMP '1969-12-31 23:59:59.0005', ms_col >= TIMESTAMP '1969-12-31 23:59:59.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# TIMESTAMP literal, ms_col, 1969-12-31 23:59:59.0005, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.0005' = ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' <> ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' < ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' <= ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' > ms_col, TIMESTAMP '1969-12-31 23:59:59.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+##### fractional boundary comparisons with ms
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# bare string, s_col, 1970-01-01 00:00:00.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1970-01-01 00:00:00.5', s_col <> '1970-01-01 00:00:00.5', s_col < '1970-01-01 00:00:00.5', s_col <= '1970-01-01 00:00:00.5', s_col > '1970-01-01 00:00:00.5', s_col >= '1970-01-01 00:00:00.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, s_col, 1970-01-01 00:00:00.5, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = s_col, '1970-01-01 00:00:00.5' <> s_col, '1970-01-01 00:00:00.5' < s_col, '1970-01-01 00:00:00.5' <= s_col, '1970-01-01 00:00:00.5' > s_col, '1970-01-01 00:00:00.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, s_col, 1969-12-31 23:59:59.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1969-12-31 23:59:59.5', s_col <> '1969-12-31 23:59:59.5', s_col < '1969-12-31 23:59:59.5', s_col <= '1969-12-31 23:59:59.5', s_col > '1969-12-31 23:59:59.5', s_col >= '1969-12-31 23:59:59.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, s_col, 1969-12-31 23:59:59.5, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = s_col, '1969-12-31 23:59:59.5' <> s_col, '1969-12-31 23:59:59.5' < s_col, '1969-12-31 23:59:59.5' <= s_col, '1969-12-31 23:59:59.5' > s_col, '1969-12-31 23:59:59.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1970-01-01 00:00:00.0005', ms_col <> '1970-01-01 00:00:00.0005', ms_col < '1970-01-01 00:00:00.0005', ms_col <= '1970-01-01 00:00:00.0005', ms_col > '1970-01-01 00:00:00.0005', ms_col >= '1970-01-01 00:00:00.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0005' = ms_col, '1970-01-01 00:00:00.0005' <> ms_col, '1970-01-01 00:00:00.0005' < ms_col, '1970-01-01 00:00:00.0005' <= ms_col, '1970-01-01 00:00:00.0005' > ms_col, '1970-01-01 00:00:00.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1969-12-31 23:59:59.0005', ms_col <> '1969-12-31 23:59:59.0005', ms_col < '1969-12-31 23:59:59.0005', ms_col <= '1969-12-31 23:59:59.0005', ms_col > '1969-12-31 23:59:59.0005', ms_col >= '1969-12-31 23:59:59.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0005' = ms_col, '1969-12-31 23:59:59.0005' <> ms_col, '1969-12-31 23:59:59.0005' < ms_col, '1969-12-31 23:59:59.0005' <= ms_col, '1969-12-31 23:59:59.0005' > ms_col, '1969-12-31 23:59:59.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1970-01-01 00:00:00.0000005', us_col <> '1970-01-01 00:00:00.0000005', us_col < '1970-01-01 00:00:00.0000005', us_col <= '1970-01-01 00:00:00.0000005', us_col > '1970-01-01 00:00:00.0000005', us_col >= '1970-01-01 00:00:00.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0000005' = us_col, '1970-01-01 00:00:00.0000005' <> us_col, '1970-01-01 00:00:00.0000005' < us_col, '1970-01-01 00:00:00.0000005' <= us_col, '1970-01-01 00:00:00.0000005' > us_col, '1970-01-01 00:00:00.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1969-12-31 23:59:59.0000005', us_col <> '1969-12-31 23:59:59.0000005', us_col < '1969-12-31 23:59:59.0000005', us_col <= '1969-12-31 23:59:59.0000005', us_col > '1969-12-31 23:59:59.0000005', us_col >= '1969-12-31 23:59:59.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0000005' = us_col, '1969-12-31 23:59:59.0000005' <> us_col, '1969-12-31 23:59:59.0000005' < us_col, '1969-12-31 23:59:59.0000005' <= us_col, '1969-12-31 23:59:59.0000005' > us_col, '1969-12-31 23:59:59.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# TIMESTAMP literal, s_col, 1970-01-01 00:00:00.5, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1970-01-01 00:00:00.5', s_col <> TIMESTAMP '1970-01-01 00:00:00.5', s_col < TIMESTAMP '1970-01-01 00:00:00.5', s_col <= TIMESTAMP '1970-01-01 00:00:00.5', s_col > TIMESTAMP '1970-01-01 00:00:00.5', s_col >= TIMESTAMP '1970-01-01 00:00:00.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# TIMESTAMP literal, s_col, 1970-01-01 00:00:00.5, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.5' = s_col, TIMESTAMP '1970-01-01 00:00:00.5' <> s_col, TIMESTAMP '1970-01-01 00:00:00.5' < s_col, TIMESTAMP '1970-01-01 00:00:00.5' <= s_col, TIMESTAMP '1970-01-01 00:00:00.5' > s_col, TIMESTAMP '1970-01-01 00:00:00.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# TIMESTAMP literal, s_col, 1969-12-31 23:59:59.5, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1969-12-31 23:59:59.5', s_col <> TIMESTAMP '1969-12-31 23:59:59.5', s_col < TIMESTAMP '1969-12-31 23:59:59.5', s_col <= TIMESTAMP '1969-12-31 23:59:59.5', s_col > TIMESTAMP '1969-12-31 23:59:59.5', s_col >= TIMESTAMP '1969-12-31 23:59:59.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# TIMESTAMP literal, s_col, 1969-12-31 23:59:59.5, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.5' = s_col, TIMESTAMP '1969-12-31 23:59:59.5' <> s_col, TIMESTAMP '1969-12-31 23:59:59.5' < s_col, TIMESTAMP '1969-12-31 23:59:59.5' <= s_col, TIMESTAMP '1969-12-31 23:59:59.5' > s_col, TIMESTAMP '1969-12-31 23:59:59.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+##### fractional boundary comparisons with s
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# bare string, s_col, 1970-01-01 00:00:00.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1970-01-01 00:00:00.5', s_col <> '1970-01-01 00:00:00.5', s_col < '1970-01-01 00:00:00.5', s_col <= '1970-01-01 00:00:00.5', s_col > '1970-01-01 00:00:00.5', s_col >= '1970-01-01 00:00:00.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, s_col, 1970-01-01 00:00:00.5, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = s_col, '1970-01-01 00:00:00.5' <> s_col, '1970-01-01 00:00:00.5' < s_col, '1970-01-01 00:00:00.5' <= s_col, '1970-01-01 00:00:00.5' > s_col, '1970-01-01 00:00:00.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, s_col, 1969-12-31 23:59:59.5, col op lit
+query IBBBBBB
+SELECT id, s_col = '1969-12-31 23:59:59.5', s_col <> '1969-12-31 23:59:59.5', s_col < '1969-12-31 23:59:59.5', s_col <= '1969-12-31 23:59:59.5', s_col > '1969-12-31 23:59:59.5', s_col >= '1969-12-31 23:59:59.5' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, s_col, 1969-12-31 23:59:59.5, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = s_col, '1969-12-31 23:59:59.5' <> s_col, '1969-12-31 23:59:59.5' < s_col, '1969-12-31 23:59:59.5' <= s_col, '1969-12-31 23:59:59.5' > s_col, '1969-12-31 23:59:59.5' >= s_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1970-01-01 00:00:00.0005', ms_col <> '1970-01-01 00:00:00.0005', ms_col < '1970-01-01 00:00:00.0005', ms_col <= '1970-01-01 00:00:00.0005', ms_col > '1970-01-01 00:00:00.0005', ms_col >= '1970-01-01 00:00:00.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, ms_col, 1970-01-01 00:00:00.0005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0005' = ms_col, '1970-01-01 00:00:00.0005' <> ms_col, '1970-01-01 00:00:00.0005' < ms_col, '1970-01-01 00:00:00.0005' <= ms_col, '1970-01-01 00:00:00.0005' > ms_col, '1970-01-01 00:00:00.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1969-12-31 23:59:59.0005', ms_col <> '1969-12-31 23:59:59.0005', ms_col < '1969-12-31 23:59:59.0005', ms_col <= '1969-12-31 23:59:59.0005', ms_col > '1969-12-31 23:59:59.0005', ms_col >= '1969-12-31 23:59:59.0005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, ms_col, 1969-12-31 23:59:59.0005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0005' = ms_col, '1969-12-31 23:59:59.0005' <> ms_col, '1969-12-31 23:59:59.0005' < ms_col, '1969-12-31 23:59:59.0005' <= ms_col, '1969-12-31 23:59:59.0005' > ms_col, '1969-12-31 23:59:59.0005' >= ms_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1970-01-01 00:00:00.0000005', us_col <> '1970-01-01 00:00:00.0000005', us_col < '1970-01-01 00:00:00.0000005', us_col <= '1970-01-01 00:00:00.0000005', us_col > '1970-01-01 00:00:00.0000005', us_col >= '1970-01-01 00:00:00.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+
+# bare string, us_col, 1970-01-01 00:00:00.0000005, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.0000005' = us_col, '1970-01-01 00:00:00.0000005' <> us_col, '1970-01-01 00:00:00.0000005' < us_col, '1970-01-01 00:00:00.0000005' <= us_col, '1970-01-01 00:00:00.0000005' > us_col, '1970-01-01 00:00:00.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, col op lit
+query IBBBBBB
+SELECT id, us_col = '1969-12-31 23:59:59.0000005', us_col <> '1969-12-31 23:59:59.0000005', us_col < '1969-12-31 23:59:59.0000005', us_col <= '1969-12-31 23:59:59.0000005', us_col > '1969-12-31 23:59:59.0000005', us_col >= '1969-12-31 23:59:59.0000005' FROM b ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+
+# bare string, us_col, 1969-12-31 23:59:59.0000005, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.0000005' = us_col, '1969-12-31 23:59:59.0000005' <> us_col, '1969-12-31 23:59:59.0000005' < us_col, '1969-12-31 23:59:59.0000005' <= us_col, '1969-12-31 23:59:59.0000005' > us_col, '1969-12-31 23:59:59.0000005' >= us_col FROM b ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+
+##########
+## Mixed units: the finer input wins; a DATE and a default never coarsen a value
+##########
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TTTTTT
+SELECT
+  arrow_typeof(COALESCE(s_col, DATE '2020-01-01')) AS a,
+  arrow_typeof(COALESCE(ms_col, DATE '2020-01-01')) AS b,
+  arrow_typeof(COALESCE(us_col, DATE '2020-01-01')) AS c,
+  arrow_typeof(COALESCE(ns_col, DATE '2020-01-01')) AS d,
+  arrow_typeof(COALESCE(s_col, arrow_cast(DATE '2020-01-01', 'Date64'))) AS e,
+  arrow_typeof(COALESCE(ns_col, arrow_cast(DATE '2020-01-01', 'Date64'))) AS f
+FROM b LIMIT 1;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(ms) Timestamp(ns)
+
+query TTT
+SELECT
+  arrow_typeof(CASE WHEN id = 1 THEN s_col ELSE DATE '2020-01-01' END) AS a,
+  arrow_typeof(CASE WHEN id = 1 THEN DATE '2020-01-01' ELSE us_col END) AS b,
+  arrow_typeof(CASE WHEN id = 1 THEN DATE '2020-01-01' ELSE ns_col END) AS c
+FROM b LIMIT 1;
+----
+Timestamp(s) Timestamp(µs) Timestamp(ns)
+
+query TTT
+SELECT
+  arrow_typeof(COALESCE(s_col, us_col)) AS a,
+  arrow_typeof(COALESCE(us_col, ns_col, DATE '2020-01-01')) AS b,
+  arrow_typeof(COALESCE(ns_col, TIMESTAMP '2020-01-01 00:00:00')) AS c
+FROM b LIMIT 1;
+----
+Timestamp(µs) Timestamp(ns) Timestamp(ns)
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT s_col AS v FROM b UNION ALL SELECT DATE '2020-01-01') ORDER BY v;
+----
+1969-12-31T23:59:59 Timestamp(s)
+1970-01-01T00:00:00 Timestamp(s)
+1970-01-01T00:00:01 Timestamp(s)
+2020-01-01T00:00:00 Timestamp(s)
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT DATE '2020-01-01' AS v UNION ALL SELECT ns_col FROM b) ORDER BY v;
+----
+1969-12-31T23:59:59 Timestamp(ns)
+1970-01-01T00:00:00 Timestamp(ns)
+1970-01-01T00:00:01 Timestamp(ns)
+2020-01-01T00:00:00 Timestamp(ns)
+
+# A nanosecond value is not coarsened to the default, and the literal keeps what the default can hold
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT COALESCE(arrow_cast(NULL, 'Timestamp(ns)'), TIMESTAMP '2000-01-01 00:00:00.123456789') AS v);
+----
+2000-01-01T00:00:00.123456789 Timestamp(ns)
+
+# A DATE minus a timestamp is arithmetic, not a union, and is unchanged
+query T
+SELECT arrow_typeof(DATE '2020-01-01' - us_col) FROM b LIMIT 1;
+----
+Duration(ns)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TTTTTT
+SELECT
+  arrow_typeof(COALESCE(s_col, DATE '2020-01-01')) AS a,
+  arrow_typeof(COALESCE(ms_col, DATE '2020-01-01')) AS b,
+  arrow_typeof(COALESCE(us_col, DATE '2020-01-01')) AS c,
+  arrow_typeof(COALESCE(ns_col, DATE '2020-01-01')) AS d,
+  arrow_typeof(COALESCE(s_col, arrow_cast(DATE '2020-01-01', 'Date64'))) AS e,
+  arrow_typeof(COALESCE(ns_col, arrow_cast(DATE '2020-01-01', 'Date64'))) AS f
+FROM b LIMIT 1;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(ms) Timestamp(ns)
+
+query TTT
+SELECT
+  arrow_typeof(CASE WHEN id = 1 THEN s_col ELSE DATE '2020-01-01' END) AS a,
+  arrow_typeof(CASE WHEN id = 1 THEN DATE '2020-01-01' ELSE us_col END) AS b,
+  arrow_typeof(CASE WHEN id = 1 THEN DATE '2020-01-01' ELSE ns_col END) AS c
+FROM b LIMIT 1;
+----
+Timestamp(s) Timestamp(µs) Timestamp(ns)
+
+query TTT
+SELECT
+  arrow_typeof(COALESCE(s_col, us_col)) AS a,
+  arrow_typeof(COALESCE(us_col, ns_col, DATE '2020-01-01')) AS b,
+  arrow_typeof(COALESCE(ns_col, TIMESTAMP '2020-01-01 00:00:00')) AS c
+FROM b LIMIT 1;
+----
+Timestamp(µs) Timestamp(ns) Timestamp(ns)
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT s_col AS v FROM b UNION ALL SELECT DATE '2020-01-01') ORDER BY v;
+----
+1969-12-31T23:59:59 Timestamp(s)
+1970-01-01T00:00:00 Timestamp(s)
+1970-01-01T00:00:01 Timestamp(s)
+2020-01-01T00:00:00 Timestamp(s)
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT DATE '2020-01-01' AS v UNION ALL SELECT ns_col FROM b) ORDER BY v;
+----
+1969-12-31T23:59:59 Timestamp(ns)
+1970-01-01T00:00:00 Timestamp(ns)
+1970-01-01T00:00:01 Timestamp(ns)
+2020-01-01T00:00:00 Timestamp(ns)
+
+# A nanosecond value is not coarsened to the default, and the literal keeps what the default can hold
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT COALESCE(arrow_cast(NULL, 'Timestamp(ns)'), TIMESTAMP '2000-01-01 00:00:00.123456789') AS v);
+----
+2000-01-01T00:00:00.123456 Timestamp(ns)
+
+# A DATE minus a timestamp is arithmetic, not a union, and is unchanged
+query T
+SELECT arrow_typeof(DATE '2020-01-01' - us_col) FROM b LIMIT 1;
+----
+Duration(ns)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s
+query TTTTTT
+SELECT
+  arrow_typeof(COALESCE(s_col, DATE '2020-01-01')) AS a,
+  arrow_typeof(COALESCE(ms_col, DATE '2020-01-01')) AS b,
+  arrow_typeof(COALESCE(us_col, DATE '2020-01-01')) AS c,
+  arrow_typeof(COALESCE(ns_col, DATE '2020-01-01')) AS d,
+  arrow_typeof(COALESCE(s_col, arrow_cast(DATE '2020-01-01', 'Date64'))) AS e,
+  arrow_typeof(COALESCE(ns_col, arrow_cast(DATE '2020-01-01', 'Date64'))) AS f
+FROM b LIMIT 1;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(ms) Timestamp(ns)
+
+query TTT
+SELECT
+  arrow_typeof(CASE WHEN id = 1 THEN s_col ELSE DATE '2020-01-01' END) AS a,
+  arrow_typeof(CASE WHEN id = 1 THEN DATE '2020-01-01' ELSE us_col END) AS b,
+  arrow_typeof(CASE WHEN id = 1 THEN DATE '2020-01-01' ELSE ns_col END) AS c
+FROM b LIMIT 1;
+----
+Timestamp(s) Timestamp(µs) Timestamp(ns)
+
+query TTT
+SELECT
+  arrow_typeof(COALESCE(s_col, us_col)) AS a,
+  arrow_typeof(COALESCE(us_col, ns_col, DATE '2020-01-01')) AS b,
+  arrow_typeof(COALESCE(ns_col, TIMESTAMP '2020-01-01 00:00:00')) AS c
+FROM b LIMIT 1;
+----
+Timestamp(µs) Timestamp(ns) Timestamp(ns)
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT s_col AS v FROM b UNION ALL SELECT DATE '2020-01-01') ORDER BY v;
+----
+1969-12-31T23:59:59 Timestamp(s)
+1970-01-01T00:00:00 Timestamp(s)
+1970-01-01T00:00:01 Timestamp(s)
+2020-01-01T00:00:00 Timestamp(s)
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT DATE '2020-01-01' AS v UNION ALL SELECT ns_col FROM b) ORDER BY v;
+----
+1969-12-31T23:59:59 Timestamp(ns)
+1970-01-01T00:00:00 Timestamp(ns)
+1970-01-01T00:00:01 Timestamp(ns)
+2020-01-01T00:00:00 Timestamp(ns)
+
+# A nanosecond value is not coarsened to the default, and the literal keeps what the default can hold
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT COALESCE(arrow_cast(NULL, 'Timestamp(ns)'), TIMESTAMP '2000-01-01 00:00:00.123456789') AS v);
+----
+2000-01-01T00:00:00 Timestamp(ns)
+
+# A DATE minus a timestamp is arithmetic, not a union, and is unchanged
+query T
+SELECT arrow_typeof(DATE '2020-01-01' - us_col) FROM b LIMIT 1;
+----
+Duration(ns)
+
+##########
+## Unqualified TIMESTAMP, CAST and a precision written out, for every unit
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TPPP
+SELECT
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00.9999995') AS t,
+  TIMESTAMP '2000-01-01 00:00:00.9999995' AS a,
+  CAST('2000-01-01 00:00:00.9999995' AS TIMESTAMP) AS b,
+  '2000-01-01 00:00:00.9999995'::TIMESTAMP AS c;
+----
+Timestamp(ns) 2000-01-01T00:00:00.999999500 2000-01-01T00:00:00.999999500 2000-01-01T00:00:00.999999500
+
+# before the epoch, where truncating and rounding toward zero differ
+query PPP
+SELECT
+  TIMESTAMP '1969-12-31 23:59:59.9999995' AS a,
+  CAST('1969-12-31 23:59:59.9999995' AS TIMESTAMP) AS b,
+  TIMESTAMP '1969-12-31 23:59:59.0000005' AS c;
+----
+1969-12-31T23:59:59.999999500 1969-12-31T23:59:59.999999500 1969-12-31T23:59:59.000000500
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TPPP
+SELECT
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00.9999995') AS t,
+  TIMESTAMP '2000-01-01 00:00:00.9999995' AS a,
+  CAST('2000-01-01 00:00:00.9999995' AS TIMESTAMP) AS b,
+  '2000-01-01 00:00:00.9999995'::TIMESTAMP AS c;
+----
+Timestamp(µs) 2000-01-01T00:00:00.999999 2000-01-01T00:00:00.999999 2000-01-01T00:00:00.999999
+
+# before the epoch, where truncating and rounding toward zero differ
+query PPP
+SELECT
+  TIMESTAMP '1969-12-31 23:59:59.9999995' AS a,
+  CAST('1969-12-31 23:59:59.9999995' AS TIMESTAMP) AS b,
+  TIMESTAMP '1969-12-31 23:59:59.0000005' AS c;
+----
+1969-12-31T23:59:59.999999 1969-12-31T23:59:59.999999 1969-12-31T23:59:59
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms
+query TPPP
+SELECT
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00.9999995') AS t,
+  TIMESTAMP '2000-01-01 00:00:00.9999995' AS a,
+  CAST('2000-01-01 00:00:00.9999995' AS TIMESTAMP) AS b,
+  '2000-01-01 00:00:00.9999995'::TIMESTAMP AS c;
+----
+Timestamp(ms) 2000-01-01T00:00:00.999 2000-01-01T00:00:00.999 2000-01-01T00:00:00.999
+
+# before the epoch, where truncating and rounding toward zero differ
+query PPP
+SELECT
+  TIMESTAMP '1969-12-31 23:59:59.9999995' AS a,
+  CAST('1969-12-31 23:59:59.9999995' AS TIMESTAMP) AS b,
+  TIMESTAMP '1969-12-31 23:59:59.0000005' AS c;
+----
+1969-12-31T23:59:59.999 1969-12-31T23:59:59.999 1969-12-31T23:59:59
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s
+query TPPP
+SELECT
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00.9999995') AS t,
+  TIMESTAMP '2000-01-01 00:00:00.9999995' AS a,
+  CAST('2000-01-01 00:00:00.9999995' AS TIMESTAMP) AS b,
+  '2000-01-01 00:00:00.9999995'::TIMESTAMP AS c;
+----
+Timestamp(s) 2000-01-01T00:00:00 2000-01-01T00:00:00 2000-01-01T00:00:00
+
+# before the epoch, where truncating and rounding toward zero differ
+query PPP
+SELECT
+  TIMESTAMP '1969-12-31 23:59:59.9999995' AS a,
+  CAST('1969-12-31 23:59:59.9999995' AS TIMESTAMP) AS b,
+  TIMESTAMP '1969-12-31 23:59:59.0000005' AS c;
+----
+1969-12-31T23:59:59 1969-12-31T23:59:59 1969-12-31T23:59:59
+
+##########
+## An explicit precision and the suffixed functions ignore the setting
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TTTTTT
+SELECT
+  arrow_typeof(TIMESTAMP(0) '2000-01-01') AS a,
+  arrow_typeof(TIMESTAMP(3) '2000-01-01') AS b,
+  arrow_typeof(TIMESTAMP(6) '2000-01-01') AS c,
+  arrow_typeof(TIMESTAMP(9) '2000-01-01') AS d,
+  arrow_typeof(CAST('2000-01-01' AS TIMESTAMP(3))) AS e,
+  arrow_typeof(TIMESTAMPTZ(6) '2000-01-01') AS f;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(ms) Timestamp(µs)
+
+query TTTT
+SELECT
+  arrow_typeof(to_timestamp_seconds('2000-01-01')) AS a,
+  arrow_typeof(to_timestamp_millis('2000-01-01')) AS b,
+  arrow_typeof(to_timestamp_micros('2000-01-01')) AS c,
+  arrow_typeof(to_timestamp_nanos('2000-01-01')) AS d;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns)
+
+query PPP
+SELECT
+  TIMESTAMP(6) '2000-01-01 00:00:00.9999995' AS a,
+  TIMESTAMP(3) '2000-01-01 00:00:00.9999995' AS b,
+  TIMESTAMP(9) '2000-01-01 00:00:00.9999995' AS c;
+----
+2000-01-01T00:00:00.999999 2000-01-01T00:00:00.999 2000-01-01T00:00:00.999999500
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TTTTTT
+SELECT
+  arrow_typeof(TIMESTAMP(0) '2000-01-01') AS a,
+  arrow_typeof(TIMESTAMP(3) '2000-01-01') AS b,
+  arrow_typeof(TIMESTAMP(6) '2000-01-01') AS c,
+  arrow_typeof(TIMESTAMP(9) '2000-01-01') AS d,
+  arrow_typeof(CAST('2000-01-01' AS TIMESTAMP(3))) AS e,
+  arrow_typeof(TIMESTAMPTZ(6) '2000-01-01') AS f;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(ms) Timestamp(µs)
+
+query TTTT
+SELECT
+  arrow_typeof(to_timestamp_seconds('2000-01-01')) AS a,
+  arrow_typeof(to_timestamp_millis('2000-01-01')) AS b,
+  arrow_typeof(to_timestamp_micros('2000-01-01')) AS c,
+  arrow_typeof(to_timestamp_nanos('2000-01-01')) AS d;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns)
+
+query PPP
+SELECT
+  TIMESTAMP(6) '2000-01-01 00:00:00.9999995' AS a,
+  TIMESTAMP(3) '2000-01-01 00:00:00.9999995' AS b,
+  TIMESTAMP(9) '2000-01-01 00:00:00.9999995' AS c;
+----
+2000-01-01T00:00:00.999999 2000-01-01T00:00:00.999 2000-01-01T00:00:00.999999500
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms
+query TTTTTT
+SELECT
+  arrow_typeof(TIMESTAMP(0) '2000-01-01') AS a,
+  arrow_typeof(TIMESTAMP(3) '2000-01-01') AS b,
+  arrow_typeof(TIMESTAMP(6) '2000-01-01') AS c,
+  arrow_typeof(TIMESTAMP(9) '2000-01-01') AS d,
+  arrow_typeof(CAST('2000-01-01' AS TIMESTAMP(3))) AS e,
+  arrow_typeof(TIMESTAMPTZ(6) '2000-01-01') AS f;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(ms) Timestamp(µs)
+
+query TTTT
+SELECT
+  arrow_typeof(to_timestamp_seconds('2000-01-01')) AS a,
+  arrow_typeof(to_timestamp_millis('2000-01-01')) AS b,
+  arrow_typeof(to_timestamp_micros('2000-01-01')) AS c,
+  arrow_typeof(to_timestamp_nanos('2000-01-01')) AS d;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns)
+
+query PPP
+SELECT
+  TIMESTAMP(6) '2000-01-01 00:00:00.9999995' AS a,
+  TIMESTAMP(3) '2000-01-01 00:00:00.9999995' AS b,
+  TIMESTAMP(9) '2000-01-01 00:00:00.9999995' AS c;
+----
+2000-01-01T00:00:00.999999 2000-01-01T00:00:00.999 2000-01-01T00:00:00.999999500
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s
+query TTTTTT
+SELECT
+  arrow_typeof(TIMESTAMP(0) '2000-01-01') AS a,
+  arrow_typeof(TIMESTAMP(3) '2000-01-01') AS b,
+  arrow_typeof(TIMESTAMP(6) '2000-01-01') AS c,
+  arrow_typeof(TIMESTAMP(9) '2000-01-01') AS d,
+  arrow_typeof(CAST('2000-01-01' AS TIMESTAMP(3))) AS e,
+  arrow_typeof(TIMESTAMPTZ(6) '2000-01-01') AS f;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(ms) Timestamp(µs)
+
+query TTTT
+SELECT
+  arrow_typeof(to_timestamp_seconds('2000-01-01')) AS a,
+  arrow_typeof(to_timestamp_millis('2000-01-01')) AS b,
+  arrow_typeof(to_timestamp_micros('2000-01-01')) AS c,
+  arrow_typeof(to_timestamp_nanos('2000-01-01')) AS d;
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns)
+
+query PPP
+SELECT
+  TIMESTAMP(6) '2000-01-01 00:00:00.9999995' AS a,
+  TIMESTAMP(3) '2000-01-01 00:00:00.9999995' AS b,
+  TIMESTAMP(9) '2000-01-01 00:00:00.9999995' AS c;
+----
+2000-01-01T00:00:00.999999 2000-01-01T00:00:00.999 2000-01-01T00:00:00.999999500
+
+##########
+## A number cast to TIMESTAMP counts seconds whatever the unit
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TPPPP
+SELECT
+  arrow_typeof(CAST(1 AS TIMESTAMP)) AS t,
+  CAST(1 AS TIMESTAMP) AS a,
+  CAST(-1 AS TIMESTAMP) AS b,
+  CAST(1 AS TIMESTAMP(6)) AS c,
+  CAST(1 AS TIMESTAMP(9)) AS d;
+----
+Timestamp(ns) 1970-01-01T00:00:01 1969-12-31T23:59:59 1970-01-01T00:00:00.000001 1970-01-01T00:00:01
+
+# An Int32 is not seconds, as before: it counts the unit of the type
+query PPP
+SELECT CAST(s AS TIMESTAMP) AS a, 1::BIGINT::TIMESTAMP AS b, CAST(arrow_cast(1, 'Int32') AS TIMESTAMP) AS c FROM (SELECT 946684800::BIGINT AS s);
+----
+2000-01-01T00:00:00 1970-01-01T00:00:01 1970-01-01T00:00:00.000000001
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TPPPP
+SELECT
+  arrow_typeof(CAST(1 AS TIMESTAMP)) AS t,
+  CAST(1 AS TIMESTAMP) AS a,
+  CAST(-1 AS TIMESTAMP) AS b,
+  CAST(1 AS TIMESTAMP(6)) AS c,
+  CAST(1 AS TIMESTAMP(9)) AS d;
+----
+Timestamp(µs) 1970-01-01T00:00:01 1969-12-31T23:59:59 1970-01-01T00:00:00.000001 1970-01-01T00:00:01
+
+# An Int32 is not seconds, as before: it counts the unit of the type
+query PPP
+SELECT CAST(s AS TIMESTAMP) AS a, 1::BIGINT::TIMESTAMP AS b, CAST(arrow_cast(1, 'Int32') AS TIMESTAMP) AS c FROM (SELECT 946684800::BIGINT AS s);
+----
+2000-01-01T00:00:00 1970-01-01T00:00:01 1970-01-01T00:00:00.000001
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms
+query TPPPP
+SELECT
+  arrow_typeof(CAST(1 AS TIMESTAMP)) AS t,
+  CAST(1 AS TIMESTAMP) AS a,
+  CAST(-1 AS TIMESTAMP) AS b,
+  CAST(1 AS TIMESTAMP(6)) AS c,
+  CAST(1 AS TIMESTAMP(9)) AS d;
+----
+Timestamp(ms) 1970-01-01T00:00:01 1969-12-31T23:59:59 1970-01-01T00:00:00.000001 1970-01-01T00:00:01
+
+# An Int32 is not seconds, as before: it counts the unit of the type
+query PPP
+SELECT CAST(s AS TIMESTAMP) AS a, 1::BIGINT::TIMESTAMP AS b, CAST(arrow_cast(1, 'Int32') AS TIMESTAMP) AS c FROM (SELECT 946684800::BIGINT AS s);
+----
+2000-01-01T00:00:00 1970-01-01T00:00:01 1970-01-01T00:00:00.001
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s
+query TPPPP
+SELECT
+  arrow_typeof(CAST(1 AS TIMESTAMP)) AS t,
+  CAST(1 AS TIMESTAMP) AS a,
+  CAST(-1 AS TIMESTAMP) AS b,
+  CAST(1 AS TIMESTAMP(6)) AS c,
+  CAST(1 AS TIMESTAMP(9)) AS d;
+----
+Timestamp(s) 1970-01-01T00:00:01 1969-12-31T23:59:59 1970-01-01T00:00:00.000001 1970-01-01T00:00:01
+
+# An Int32 is not seconds, as before: it counts the unit of the type
+query PPP
+SELECT CAST(s AS TIMESTAMP) AS a, 1::BIGINT::TIMESTAMP AS b, CAST(arrow_cast(1, 'Int32') AS TIMESTAMP) AS c FROM (SELECT 946684800::BIGINT AS s);
+----
+2000-01-01T00:00:00 1970-01-01T00:00:01 1970-01-01T00:00:01
+
+##########
+## Time zones are independent of the unit
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+statement ok
+SET datafusion.execution.time_zone = '+08:00';
+
+query TTT
+SELECT
+  arrow_typeof(TIMESTAMPTZ '2000-01-01 00:00:00') AS a,
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00') AS b,
+  arrow_typeof(CAST('2000-01-01 00:00:00' AS TIMESTAMP WITH TIME ZONE)) AS c;
+----
+Timestamp(ns, "+08:00") Timestamp(ns) Timestamp(ns, "+08:00")
+
+query P
+SELECT TIMESTAMPTZ '2000-01-01 00:00:00';
+----
+2000-01-01T00:00:00+08:00
+
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+query TT
+SELECT
+  arrow_typeof(TIMESTAMPTZ '2000-01-01 00:00:00') AS a,
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00') AS b;
+----
+Timestamp(ns, "America/New_York") Timestamp(ns)
+
+query P
+SELECT TIMESTAMPTZ '2000-01-01 00:00:00';
+----
+2000-01-01T00:00:00-05:00
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+statement ok
+SET datafusion.execution.time_zone = '+08:00';
+
+query TTT
+SELECT
+  arrow_typeof(TIMESTAMPTZ '2000-01-01 00:00:00') AS a,
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00') AS b,
+  arrow_typeof(CAST('2000-01-01 00:00:00' AS TIMESTAMP WITH TIME ZONE)) AS c;
+----
+Timestamp(µs, "+08:00") Timestamp(µs) Timestamp(µs, "+08:00")
+
+query P
+SELECT TIMESTAMPTZ '2000-01-01 00:00:00';
+----
+2000-01-01T00:00:00+08:00
+
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+query TT
+SELECT
+  arrow_typeof(TIMESTAMPTZ '2000-01-01 00:00:00') AS a,
+  arrow_typeof(TIMESTAMP '2000-01-01 00:00:00') AS b;
+----
+Timestamp(µs, "America/New_York") Timestamp(µs)
+
+query P
+SELECT TIMESTAMPTZ '2000-01-01 00:00:00';
+----
+2000-01-01T00:00:00-05:00
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+statement ok
+SET datafusion.execution.time_zone = 'UTC';
+
+query TTT
+SELECT
+  arrow_typeof(TIMESTAMPTZ '9999-12-31 00:00:00') AS a,
+  arrow_typeof(COALESCE(arrow_cast(NULL, 'Timestamp(µs, "UTC")'), TIMESTAMPTZ '9999-12-31 00:00:00')) AS b,
+  arrow_typeof(COALESCE(arrow_cast(NULL, 'Timestamp(µs, "+05:30")'), TIMESTAMPTZ '9999-12-31 00:00:00')) AS c;
+----
+Timestamp(µs, "UTC") Timestamp(µs, "UTC") Timestamp(µs, "UTC")
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+##########
+## Not affected yet
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# `now`, `to_timestamp` and the implicit fallbacks of date functions do not take the
+# setting yet. They are the second step.
+# with us
+query TT
+SELECT arrow_typeof(to_timestamp('2000-01-01')) AS a, arrow_typeof(to_timestamp(946684800)) AS b;
+----
+Timestamp(ns) Timestamp(ns)
+
+query T
+SELECT arrow_typeof(date_trunc('day', DATE '2000-01-01'));
+----
+Timestamp(ns)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# `now`, `to_timestamp` and the implicit fallbacks of date functions do not take the
+# setting yet. They are the second step.
+# with s
+query TT
+SELECT arrow_typeof(to_timestamp('2000-01-01')) AS a, arrow_typeof(to_timestamp(946684800)) AS b;
+----
+Timestamp(ns) Timestamp(ns)
+
+query T
+SELECT arrow_typeof(date_trunc('day', DATE '2000-01-01'));
+----
+Timestamp(ns)
+
+##########
+## Types in DDL
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+statement ok
+CREATE TABLE ddl (a TIMESTAMP, b TIMESTAMP(6), c TIMESTAMPTZ, d TIMESTAMP(9));
+
+query TTT
+DESCRIBE ddl;
+----
+a Timestamp(ms) YES
+b Timestamp(µs) YES
+c Timestamp(ms) YES
+d Timestamp(ns) YES
+
+statement ok
+CREATE TABLE ctas AS SELECT TIMESTAMP '9999-12-31 00:00:00' AS a, CAST('0001-01-01' AS TIMESTAMP) AS b;
+
+query PPTT
+SELECT a, b, arrow_typeof(a), arrow_typeof(b) FROM ctas;
+----
+9999-12-31T00:00:00 0001-01-01T00:00:00 Timestamp(ms) Timestamp(ms)
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+##########
+## A DATE at a daylight saving transition at midnight, in COALESCE, CASE and UNION
+##
+## America/Havana skips midnight on 2024-03-10 and repeats it on 2024-11-03. A DATE
+## is its first instant: the first one after a gap, the earlier of two (the policy of
+## `ScalarValue::try_from_date`). Literals are evaluated while planning, columns while
+## executing; they give the same instants. With the default and with `us`.
+##########
+
+statement ok
+CREATE TABLE hv AS
+SELECT
+  id,
+  CAST(d AS DATE) AS d,
+  arrow_cast(NULL, 'Timestamp(µs, "America/Havana")') AS missing,
+  arrow_cast(4102444800000000, 'Timestamp(µs, "America/Havana")') AS future
+FROM (VALUES (1, '2024-03-09'), (2, '2024-03-10'), (3, '2024-11-03'), (4, '2024-11-04')) AS t(id, d);
+
+# with ns
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# COALESCE of a literal
+query PPPP
+SELECT
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-09'),
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-10'),
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-11-03'),
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-11-04');
+----
+2024-03-09T00:00:00-05:00 2024-03-10T01:00:00-04:00 2024-11-03T00:00:00-04:00 2024-11-04T00:00:00-05:00
+
+# COALESCE of a column of dates
+query IPT
+SELECT id, v, arrow_typeof(v) FROM (SELECT id, COALESCE(missing, d) AS v FROM hv) ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2 2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+3 2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+4 2024-11-04T00:00:00-05:00 Timestamp(µs, "America/Havana")
+
+# the date first
+query IP
+SELECT id, COALESCE(d, missing) FROM hv ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00
+2 2024-03-10T01:00:00-04:00
+3 2024-11-03T00:00:00-04:00
+4 2024-11-04T00:00:00-05:00
+
+# CASE, a literal and a column
+query PPPP
+SELECT
+  CASE WHEN true THEN DATE '2024-03-09' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END,
+  CASE WHEN true THEN DATE '2024-03-10' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END,
+  CASE WHEN true THEN DATE '2024-11-03' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END,
+  CASE WHEN true THEN DATE '2024-11-04' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END;
+----
+2024-03-09T00:00:00-05:00 2024-03-10T01:00:00-04:00 2024-11-03T00:00:00-04:00 2024-11-04T00:00:00-05:00
+
+query IPT
+SELECT id, v, arrow_typeof(v) FROM (SELECT id, CASE WHEN missing IS NULL THEN d ELSE future END AS v FROM hv) ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2 2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+3 2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+4 2024-11-04T00:00:00-05:00 Timestamp(µs, "America/Havana")
+
+# UNION ALL of literals, and of a column of dates with a timestamp
+query PT
+SELECT v, arrow_typeof(v) FROM (
+  SELECT DATE '2024-03-10' AS v
+  UNION ALL SELECT DATE '2024-11-03'
+  UNION ALL SELECT arrow_cast(4102444800000000, 'Timestamp(µs, "America/Havana")')
+) ORDER BY v;
+----
+2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+2099-12-31T19:00:00-05:00 Timestamp(µs, "America/Havana")
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT d AS v FROM hv UNION ALL SELECT future FROM hv WHERE id = 1) ORDER BY v;
+----
+2024-03-09T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+2024-11-04T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2099-12-31T19:00:00-05:00 Timestamp(µs, "America/Havana")
+
+# The instants: the gap is 01:00 -04:00 = 05:00 UTC, the repeated midnight the first, 04:00 UTC
+query IB
+SELECT id, v = CASE id WHEN 2 THEN arrow_cast(1710046800, 'Timestamp(s, "America/Havana")')
+                       WHEN 3 THEN arrow_cast(1730606400, 'Timestamp(s, "America/Havana")') END
+FROM (SELECT id, COALESCE(missing, d) AS v FROM hv) WHERE id IN (2, 3) ORDER BY id;
+----
+2 true
+3 true
+
+# with us
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# COALESCE of a literal
+query PPPP
+SELECT
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-09'),
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-03-10'),
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-11-03'),
+  COALESCE(arrow_cast(NULL, 'Timestamp(µs, "America/Havana")'), DATE '2024-11-04');
+----
+2024-03-09T00:00:00-05:00 2024-03-10T01:00:00-04:00 2024-11-03T00:00:00-04:00 2024-11-04T00:00:00-05:00
+
+# COALESCE of a column of dates
+query IPT
+SELECT id, v, arrow_typeof(v) FROM (SELECT id, COALESCE(missing, d) AS v FROM hv) ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2 2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+3 2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+4 2024-11-04T00:00:00-05:00 Timestamp(µs, "America/Havana")
+
+# the date first
+query IP
+SELECT id, COALESCE(d, missing) FROM hv ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00
+2 2024-03-10T01:00:00-04:00
+3 2024-11-03T00:00:00-04:00
+4 2024-11-04T00:00:00-05:00
+
+# CASE, a literal and a column
+query PPPP
+SELECT
+  CASE WHEN true THEN DATE '2024-03-09' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END,
+  CASE WHEN true THEN DATE '2024-03-10' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END,
+  CASE WHEN true THEN DATE '2024-11-03' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END,
+  CASE WHEN true THEN DATE '2024-11-04' ELSE arrow_cast(0, 'Timestamp(µs, "America/Havana")') END;
+----
+2024-03-09T00:00:00-05:00 2024-03-10T01:00:00-04:00 2024-11-03T00:00:00-04:00 2024-11-04T00:00:00-05:00
+
+query IPT
+SELECT id, v, arrow_typeof(v) FROM (SELECT id, CASE WHEN missing IS NULL THEN d ELSE future END AS v FROM hv) ORDER BY id;
+----
+1 2024-03-09T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2 2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+3 2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+4 2024-11-04T00:00:00-05:00 Timestamp(µs, "America/Havana")
+
+# UNION ALL of literals, and of a column of dates with a timestamp
+query PT
+SELECT v, arrow_typeof(v) FROM (
+  SELECT DATE '2024-03-10' AS v
+  UNION ALL SELECT DATE '2024-11-03'
+  UNION ALL SELECT arrow_cast(4102444800000000, 'Timestamp(µs, "America/Havana")')
+) ORDER BY v;
+----
+2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+2099-12-31T19:00:00-05:00 Timestamp(µs, "America/Havana")
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT d AS v FROM hv UNION ALL SELECT future FROM hv WHERE id = 1) ORDER BY v;
+----
+2024-03-09T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2024-03-10T01:00:00-04:00 Timestamp(µs, "America/Havana")
+2024-11-03T00:00:00-04:00 Timestamp(µs, "America/Havana")
+2024-11-04T00:00:00-05:00 Timestamp(µs, "America/Havana")
+2099-12-31T19:00:00-05:00 Timestamp(µs, "America/Havana")
+
+# The instants: the gap is 01:00 -04:00 = 05:00 UTC, the repeated midnight the first, 04:00 UTC
+query IB
+SELECT id, v = CASE id WHEN 2 THEN arrow_cast(1710046800, 'Timestamp(s, "America/Havana")')
+                       WHEN 3 THEN arrow_cast(1730606400, 'Timestamp(s, "America/Havana")') END
+FROM (SELECT id, COALESCE(missing, d) AS v FROM hv) WHERE id IN (2, 3) ORDER BY id;
+----
+2 true
+3 true
+
+##########
+## A DATE joins a *zoned* timestamp as local midnight in that zone
+##
+## COALESCE, CASE and UNION of a DATE with a timestamp that has a time zone used to give a
+## timestamp without a time zone in nanoseconds, in which the column kept its instants (read
+## as UTC) and the DATE was midnight UTC. They now give the type of the timestamp, and the
+## DATE is midnight *in its zone*: with +05:30 that is the instant 5 1/2 hours before
+## midnight UTC. The instants of the column are the same. A UTC column is not affected at
+## all: the DATE is midnight UTC, as it was. With the default, `ns`, as well.
+##########
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+CREATE TABLE zoned AS
+SELECT
+  arrow_cast(v, 'Timestamp(µs, "+05:30")') AS plus530,
+  arrow_cast(v, 'Timestamp(µs, "UTC")') AS utc
+FROM (VALUES (CAST(NULL AS BIGINT)), (1583020800000000)) AS t(v);
+
+# +05:30: the DATE is midnight at +05:30, the instant 2020-02-29T18:30:00Z
+query B
+SELECT COALESCE(arrow_cast(NULL, 'Timestamp(µs, "+05:30")'), DATE '2020-03-01') = arrow_cast('2020-02-29T18:30:00Z', 'Timestamp(µs, "+05:30")');
+----
+true
+
+# not midnight UTC, which is what the DATE used to be
+query B
+SELECT COALESCE(arrow_cast(NULL, 'Timestamp(µs, "+05:30")'), DATE '2020-03-01') = arrow_cast('2020-03-01T00:00:00Z', 'Timestamp(µs, "+05:30")');
+----
+false
+
+# the value of the column is the same instant (1583020800 s = 2020-03-01T00:00:00Z)
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT COALESCE(plus530, DATE '2020-03-01') AS v FROM zoned) ORDER BY v;
+----
+2020-03-01T00:00:00+05:30 Timestamp(µs, "+05:30")
+2020-03-01T05:30:00+05:30 Timestamp(µs, "+05:30")
+
+# read without a time zone, as the result used to be, it is 5 1/2 hours before midnight UTC,
+# not midnight UTC as it was
+query BB
+SELECT
+  arrow_cast(COALESCE(arrow_cast(NULL, 'Timestamp(µs, "+05:30")'), DATE '2020-03-01'), 'Timestamp(µs)') = TIMESTAMP(6) '2020-02-29 18:30:00',
+  arrow_cast(COALESCE(arrow_cast(NULL, 'Timestamp(µs, "+05:30")'), DATE '2020-03-01'), 'Timestamp(µs)') = TIMESTAMP(6) '2020-03-01 00:00:00';
+----
+true false
+
+query TT
+SELECT
+  arrow_typeof(COALESCE(arrow_cast(NULL, 'Timestamp(ns, "+05:30")'), DATE '2020-03-01')),
+  arrow_typeof(CASE WHEN true THEN arrow_cast(NULL, 'Timestamp(ns, "+05:30")') ELSE DATE '2020-03-01' END);
+----
+Timestamp(ns, "+05:30") Timestamp(ns, "+05:30")
+
+# UTC: the DATE is midnight UTC, the instants are those of the column and of midnight UTC
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT COALESCE(utc, DATE '2020-03-01') AS v FROM zoned) ORDER BY v;
+----
+2020-03-01T00:00:00Z Timestamp(µs, "UTC")
+2020-03-01T00:00:00Z Timestamp(µs, "UTC")
+
+query B
+SELECT COALESCE(arrow_cast(NULL, 'Timestamp(µs, "UTC")'), DATE '2020-03-01') = arrow_cast('2020-03-01T00:00:00Z', 'Timestamp(µs, "UTC")');
+----
+true
+
+# read without a time zone, as it used to be, it is the same, midnight UTC
+query B
+SELECT arrow_cast(COALESCE(arrow_cast(NULL, 'Timestamp(µs, "UTC")'), DATE '2020-03-01'), 'Timestamp(ns)') = TIMESTAMP(9) '2020-03-01 00:00:00';
+----
+true
+
+# `Timestamp(µs, "UTC")` is what a Delta table reads as; a UNION and a CASE as well
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT utc AS v FROM zoned UNION ALL SELECT DATE '2020-03-02') ORDER BY v NULLS FIRST;
+----
+NULL Timestamp(µs, "UTC")
+2020-03-01T00:00:00Z Timestamp(µs, "UTC")
+2020-03-02T00:00:00Z Timestamp(µs, "UTC")
+
+query PT
+SELECT v, arrow_typeof(v) FROM (SELECT CASE WHEN utc IS NULL THEN DATE '2020-03-02' ELSE utc END AS v FROM zoned) ORDER BY v;
+----
+2020-03-01T00:00:00Z Timestamp(µs, "UTC")
+2020-03-02T00:00:00Z Timestamp(µs, "UTC")
+
+##########
+## What the setting truncates, and what it does not
+##
+## An unqualified `TIMESTAMP '...'` or `CAST('...' AS TIMESTAMP)` is a timestamp of the
+## configured unit, so the digits finer than it are dropped *before* the comparison:
+## the literal is truncated (not rounded, also before the epoch), then compared with
+## a column of any unit. A bare string (`col = '...'`) is not a timestamp yet, so it is
+## compared exactly in the unit of the column. The way to an exact comparison with a
+## coarse setting is a bare string, or an explicit precision, `TIMESTAMP(9) '...'`.
+##
+## Columns hold -1 s, -0.123456 s, 0, +0.123456 s and +1 s, in every unit (floored).
+## The expected rows are computed in exact arithmetic.
+##########
+
+statement ok
+CREATE TABLE tr AS
+SELECT
+  id,
+  arrow_cast(s, 'Timestamp(s)') AS s_col,
+  arrow_cast(ms, 'Timestamp(ms)') AS ms_col,
+  arrow_cast(us, 'Timestamp(µs)') AS us_col,
+  arrow_cast(ns, 'Timestamp(ns)') AS ns_col
+FROM (VALUES
+  (1, -1, -1000, -1000000, -1000000000),
+  (2, -1, -124, -123456, -123456000),
+  (3, 0, 0, 0, 0),
+  (4, 0, 123, 123456, 123456000),
+  (5, 1, 1000, 1000000, 1000000000)
+) AS t(id, s, ms, us, ns);
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = TIMESTAMP '1970-01-01 00:00:00.123456789', ns_col <> TIMESTAMP '1970-01-01 00:00:00.123456789', ns_col < TIMESTAMP '1970-01-01 00:00:00.123456789', ns_col <= TIMESTAMP '1970-01-01 00:00:00.123456789', ns_col > TIMESTAMP '1970-01-01 00:00:00.123456789', ns_col >= TIMESTAMP '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 true false false true false true
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456789' = ns_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <> ns_col, TIMESTAMP '1970-01-01 00:00:00.123456789' < ns_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <= ns_col, TIMESTAMP '1970-01-01 00:00:00.123456789' > ns_col, TIMESTAMP '1970-01-01 00:00:00.123456789' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 true false false true false true
+5 false true true true false false
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1970-01-01 00:00:00.123456789', us_col <> TIMESTAMP '1970-01-01 00:00:00.123456789', us_col < TIMESTAMP '1970-01-01 00:00:00.123456789', us_col <= TIMESTAMP '1970-01-01 00:00:00.123456789', us_col > TIMESTAMP '1970-01-01 00:00:00.123456789', us_col >= TIMESTAMP '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 true false false true false true
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), us_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456789' = us_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <> us_col, TIMESTAMP '1970-01-01 00:00:00.123456789' < us_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <= us_col, TIMESTAMP '1970-01-01 00:00:00.123456789' > us_col, TIMESTAMP '1970-01-01 00:00:00.123456789' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 true false false true false true
+5 false true true true false false
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1970-01-01 00:00:00.123456789', ms_col <> TIMESTAMP '1970-01-01 00:00:00.123456789', ms_col < TIMESTAMP '1970-01-01 00:00:00.123456789', ms_col <= TIMESTAMP '1970-01-01 00:00:00.123456789', ms_col > TIMESTAMP '1970-01-01 00:00:00.123456789', ms_col >= TIMESTAMP '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), ms_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456789' = ms_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <> ms_col, TIMESTAMP '1970-01-01 00:00:00.123456789' < ms_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <= ms_col, TIMESTAMP '1970-01-01 00:00:00.123456789' > ms_col, TIMESTAMP '1970-01-01 00:00:00.123456789' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1970-01-01 00:00:00.123456789', s_col <> TIMESTAMP '1970-01-01 00:00:00.123456789', s_col < TIMESTAMP '1970-01-01 00:00:00.123456789', s_col <= TIMESTAMP '1970-01-01 00:00:00.123456789', s_col > TIMESTAMP '1970-01-01 00:00:00.123456789', s_col >= TIMESTAMP '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456789' = s_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <> s_col, TIMESTAMP '1970-01-01 00:00:00.123456789' < s_col, TIMESTAMP '1970-01-01 00:00:00.123456789' <= s_col, TIMESTAMP '1970-01-01 00:00:00.123456789' > s_col, TIMESTAMP '1970-01-01 00:00:00.123456789' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with us: typed CAST 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), ns_col <> CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), ns_col < CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), ns_col <= CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), ns_col > CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), ns_col >= CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 true false false true false true
+5 false true false false true true
+
+# with us: typed CAST 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) = ns_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) <> ns_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) < ns_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) <= ns_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) > ns_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 true false false true false true
+5 false true true true false false
+
+# with us: typed CAST 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), s_col <> CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), s_col < CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), s_col <= CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), s_col > CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP), s_col >= CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with us: typed CAST 1970-01-01 00:00:00.123456789 (after the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) = s_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) <> s_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) < s_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) <= s_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) > s_col, CAST('1970-01-01 00:00:00.123456789' AS TIMESTAMP) >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = '1970-01-01 00:00:00.123456789', ns_col <> '1970-01-01 00:00:00.123456789', ns_col < '1970-01-01 00:00:00.123456789', ns_col <= '1970-01-01 00:00:00.123456789', ns_col > '1970-01-01 00:00:00.123456789', ns_col >= '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), ns_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456789' = ns_col, '1970-01-01 00:00:00.123456789' <> ns_col, '1970-01-01 00:00:00.123456789' < ns_col, '1970-01-01 00:00:00.123456789' <= ns_col, '1970-01-01 00:00:00.123456789' > ns_col, '1970-01-01 00:00:00.123456789' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = '1970-01-01 00:00:00.123456789', us_col <> '1970-01-01 00:00:00.123456789', us_col < '1970-01-01 00:00:00.123456789', us_col <= '1970-01-01 00:00:00.123456789', us_col > '1970-01-01 00:00:00.123456789', us_col >= '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), us_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456789' = us_col, '1970-01-01 00:00:00.123456789' <> us_col, '1970-01-01 00:00:00.123456789' < us_col, '1970-01-01 00:00:00.123456789' <= us_col, '1970-01-01 00:00:00.123456789' > us_col, '1970-01-01 00:00:00.123456789' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1970-01-01 00:00:00.123456789', ms_col <> '1970-01-01 00:00:00.123456789', ms_col < '1970-01-01 00:00:00.123456789', ms_col <= '1970-01-01 00:00:00.123456789', ms_col > '1970-01-01 00:00:00.123456789', ms_col >= '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), ms_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456789' = ms_col, '1970-01-01 00:00:00.123456789' <> ms_col, '1970-01-01 00:00:00.123456789' < ms_col, '1970-01-01 00:00:00.123456789' <= ms_col, '1970-01-01 00:00:00.123456789' > ms_col, '1970-01-01 00:00:00.123456789' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = '1970-01-01 00:00:00.123456789', s_col <> '1970-01-01 00:00:00.123456789', s_col < '1970-01-01 00:00:00.123456789', s_col <= '1970-01-01 00:00:00.123456789', s_col > '1970-01-01 00:00:00.123456789', s_col >= '1970-01-01 00:00:00.123456789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with us: bare string 1970-01-01 00:00:00.123456789 (after the epoch; the literal is exact), s_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456789' = s_col, '1970-01-01 00:00:00.123456789' <> s_col, '1970-01-01 00:00:00.123456789' < s_col, '1970-01-01 00:00:00.123456789' <= s_col, '1970-01-01 00:00:00.123456789' > s_col, '1970-01-01 00:00:00.123456789' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = TIMESTAMP '1969-12-31 23:59:59.876544789', ns_col <> TIMESTAMP '1969-12-31 23:59:59.876544789', ns_col < TIMESTAMP '1969-12-31 23:59:59.876544789', ns_col <= TIMESTAMP '1969-12-31 23:59:59.876544789', ns_col > TIMESTAMP '1969-12-31 23:59:59.876544789', ns_col >= TIMESTAMP '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544789' = ns_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <> ns_col, TIMESTAMP '1969-12-31 23:59:59.876544789' < ns_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <= ns_col, TIMESTAMP '1969-12-31 23:59:59.876544789' > ns_col, TIMESTAMP '1969-12-31 23:59:59.876544789' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1969-12-31 23:59:59.876544789', us_col <> TIMESTAMP '1969-12-31 23:59:59.876544789', us_col < TIMESTAMP '1969-12-31 23:59:59.876544789', us_col <= TIMESTAMP '1969-12-31 23:59:59.876544789', us_col > TIMESTAMP '1969-12-31 23:59:59.876544789', us_col >= TIMESTAMP '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), us_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544789' = us_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <> us_col, TIMESTAMP '1969-12-31 23:59:59.876544789' < us_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <= us_col, TIMESTAMP '1969-12-31 23:59:59.876544789' > us_col, TIMESTAMP '1969-12-31 23:59:59.876544789' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1969-12-31 23:59:59.876544789', ms_col <> TIMESTAMP '1969-12-31 23:59:59.876544789', ms_col < TIMESTAMP '1969-12-31 23:59:59.876544789', ms_col <= TIMESTAMP '1969-12-31 23:59:59.876544789', ms_col > TIMESTAMP '1969-12-31 23:59:59.876544789', ms_col >= TIMESTAMP '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), ms_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544789' = ms_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <> ms_col, TIMESTAMP '1969-12-31 23:59:59.876544789' < ms_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <= ms_col, TIMESTAMP '1969-12-31 23:59:59.876544789' > ms_col, TIMESTAMP '1969-12-31 23:59:59.876544789' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1969-12-31 23:59:59.876544789', s_col <> TIMESTAMP '1969-12-31 23:59:59.876544789', s_col < TIMESTAMP '1969-12-31 23:59:59.876544789', s_col <= TIMESTAMP '1969-12-31 23:59:59.876544789', s_col > TIMESTAMP '1969-12-31 23:59:59.876544789', s_col >= TIMESTAMP '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: typed TIMESTAMP 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544789' = s_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <> s_col, TIMESTAMP '1969-12-31 23:59:59.876544789' < s_col, TIMESTAMP '1969-12-31 23:59:59.876544789' <= s_col, TIMESTAMP '1969-12-31 23:59:59.876544789' > s_col, TIMESTAMP '1969-12-31 23:59:59.876544789' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: typed CAST 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), ns_col <> CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), ns_col < CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), ns_col <= CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), ns_col > CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), ns_col >= CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: typed CAST 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) = ns_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) <> ns_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) < ns_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) <= ns_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) > ns_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: typed CAST 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), s_col <> CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), s_col < CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), s_col <= CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), s_col > CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP), s_col >= CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: typed CAST 1969-12-31 23:59:59.876544789 (before the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) = s_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) <> s_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) < s_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) <= s_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) > s_col, CAST('1969-12-31 23:59:59.876544789' AS TIMESTAMP) >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = '1969-12-31 23:59:59.876544789', ns_col <> '1969-12-31 23:59:59.876544789', ns_col < '1969-12-31 23:59:59.876544789', ns_col <= '1969-12-31 23:59:59.876544789', ns_col > '1969-12-31 23:59:59.876544789', ns_col >= '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), ns_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544789' = ns_col, '1969-12-31 23:59:59.876544789' <> ns_col, '1969-12-31 23:59:59.876544789' < ns_col, '1969-12-31 23:59:59.876544789' <= ns_col, '1969-12-31 23:59:59.876544789' > ns_col, '1969-12-31 23:59:59.876544789' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = '1969-12-31 23:59:59.876544789', us_col <> '1969-12-31 23:59:59.876544789', us_col < '1969-12-31 23:59:59.876544789', us_col <= '1969-12-31 23:59:59.876544789', us_col > '1969-12-31 23:59:59.876544789', us_col >= '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), us_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544789' = us_col, '1969-12-31 23:59:59.876544789' <> us_col, '1969-12-31 23:59:59.876544789' < us_col, '1969-12-31 23:59:59.876544789' <= us_col, '1969-12-31 23:59:59.876544789' > us_col, '1969-12-31 23:59:59.876544789' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1969-12-31 23:59:59.876544789', ms_col <> '1969-12-31 23:59:59.876544789', ms_col < '1969-12-31 23:59:59.876544789', ms_col <= '1969-12-31 23:59:59.876544789', ms_col > '1969-12-31 23:59:59.876544789', ms_col >= '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), ms_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544789' = ms_col, '1969-12-31 23:59:59.876544789' <> ms_col, '1969-12-31 23:59:59.876544789' < ms_col, '1969-12-31 23:59:59.876544789' <= ms_col, '1969-12-31 23:59:59.876544789' > ms_col, '1969-12-31 23:59:59.876544789' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = '1969-12-31 23:59:59.876544789', s_col <> '1969-12-31 23:59:59.876544789', s_col < '1969-12-31 23:59:59.876544789', s_col <= '1969-12-31 23:59:59.876544789', s_col > '1969-12-31 23:59:59.876544789', s_col >= '1969-12-31 23:59:59.876544789' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with us: bare string 1969-12-31 23:59:59.876544789 (before the epoch; the literal is exact), s_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544789' = s_col, '1969-12-31 23:59:59.876544789' <> s_col, '1969-12-31 23:59:59.876544789' < s_col, '1969-12-31 23:59:59.876544789' <= s_col, '1969-12-31 23:59:59.876544789' > s_col, '1969-12-31 23:59:59.876544789' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = TIMESTAMP '1970-01-01 00:00:00.123456', ns_col <> TIMESTAMP '1970-01-01 00:00:00.123456', ns_col < TIMESTAMP '1970-01-01 00:00:00.123456', ns_col <= TIMESTAMP '1970-01-01 00:00:00.123456', ns_col > TIMESTAMP '1970-01-01 00:00:00.123456', ns_col >= TIMESTAMP '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456' = ns_col, TIMESTAMP '1970-01-01 00:00:00.123456' <> ns_col, TIMESTAMP '1970-01-01 00:00:00.123456' < ns_col, TIMESTAMP '1970-01-01 00:00:00.123456' <= ns_col, TIMESTAMP '1970-01-01 00:00:00.123456' > ns_col, TIMESTAMP '1970-01-01 00:00:00.123456' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1970-01-01 00:00:00.123456', us_col <> TIMESTAMP '1970-01-01 00:00:00.123456', us_col < TIMESTAMP '1970-01-01 00:00:00.123456', us_col <= TIMESTAMP '1970-01-01 00:00:00.123456', us_col > TIMESTAMP '1970-01-01 00:00:00.123456', us_col >= TIMESTAMP '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), us_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456' = us_col, TIMESTAMP '1970-01-01 00:00:00.123456' <> us_col, TIMESTAMP '1970-01-01 00:00:00.123456' < us_col, TIMESTAMP '1970-01-01 00:00:00.123456' <= us_col, TIMESTAMP '1970-01-01 00:00:00.123456' > us_col, TIMESTAMP '1970-01-01 00:00:00.123456' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1970-01-01 00:00:00.123456', ms_col <> TIMESTAMP '1970-01-01 00:00:00.123456', ms_col < TIMESTAMP '1970-01-01 00:00:00.123456', ms_col <= TIMESTAMP '1970-01-01 00:00:00.123456', ms_col > TIMESTAMP '1970-01-01 00:00:00.123456', ms_col >= TIMESTAMP '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 true false false true false true
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), ms_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456' = ms_col, TIMESTAMP '1970-01-01 00:00:00.123456' <> ms_col, TIMESTAMP '1970-01-01 00:00:00.123456' < ms_col, TIMESTAMP '1970-01-01 00:00:00.123456' <= ms_col, TIMESTAMP '1970-01-01 00:00:00.123456' > ms_col, TIMESTAMP '1970-01-01 00:00:00.123456' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 true false false true false true
+5 false true true true false false
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1970-01-01 00:00:00.123456', s_col <> TIMESTAMP '1970-01-01 00:00:00.123456', s_col < TIMESTAMP '1970-01-01 00:00:00.123456', s_col <= TIMESTAMP '1970-01-01 00:00:00.123456', s_col > TIMESTAMP '1970-01-01 00:00:00.123456', s_col >= TIMESTAMP '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.123456' = s_col, TIMESTAMP '1970-01-01 00:00:00.123456' <> s_col, TIMESTAMP '1970-01-01 00:00:00.123456' < s_col, TIMESTAMP '1970-01-01 00:00:00.123456' <= s_col, TIMESTAMP '1970-01-01 00:00:00.123456' > s_col, TIMESTAMP '1970-01-01 00:00:00.123456' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with ms: typed CAST 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), ns_col <> CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), ns_col < CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), ns_col <= CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), ns_col > CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), ns_col >= CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed CAST 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) = ns_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) <> ns_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) < ns_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) <= ns_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) > ns_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed CAST 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), s_col <> CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), s_col < CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), s_col <= CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), s_col > CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP), s_col >= CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with ms: typed CAST 1970-01-01 00:00:00.123456 (after the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) = s_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) <> s_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) < s_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) <= s_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) > s_col, CAST('1970-01-01 00:00:00.123456' AS TIMESTAMP) >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = '1970-01-01 00:00:00.123456', ns_col <> '1970-01-01 00:00:00.123456', ns_col < '1970-01-01 00:00:00.123456', ns_col <= '1970-01-01 00:00:00.123456', ns_col > '1970-01-01 00:00:00.123456', ns_col >= '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 true false false true false true
+5 false true false false true true
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), ns_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456' = ns_col, '1970-01-01 00:00:00.123456' <> ns_col, '1970-01-01 00:00:00.123456' < ns_col, '1970-01-01 00:00:00.123456' <= ns_col, '1970-01-01 00:00:00.123456' > ns_col, '1970-01-01 00:00:00.123456' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 true false false true false true
+5 false true true true false false
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = '1970-01-01 00:00:00.123456', us_col <> '1970-01-01 00:00:00.123456', us_col < '1970-01-01 00:00:00.123456', us_col <= '1970-01-01 00:00:00.123456', us_col > '1970-01-01 00:00:00.123456', us_col >= '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 true false false true false true
+5 false true false false true true
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), us_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456' = us_col, '1970-01-01 00:00:00.123456' <> us_col, '1970-01-01 00:00:00.123456' < us_col, '1970-01-01 00:00:00.123456' <= us_col, '1970-01-01 00:00:00.123456' > us_col, '1970-01-01 00:00:00.123456' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 true false false true false true
+5 false true true true false false
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1970-01-01 00:00:00.123456', ms_col <> '1970-01-01 00:00:00.123456', ms_col < '1970-01-01 00:00:00.123456', ms_col <= '1970-01-01 00:00:00.123456', ms_col > '1970-01-01 00:00:00.123456', ms_col >= '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), ms_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456' = ms_col, '1970-01-01 00:00:00.123456' <> ms_col, '1970-01-01 00:00:00.123456' < ms_col, '1970-01-01 00:00:00.123456' <= ms_col, '1970-01-01 00:00:00.123456' > ms_col, '1970-01-01 00:00:00.123456' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = '1970-01-01 00:00:00.123456', s_col <> '1970-01-01 00:00:00.123456', s_col < '1970-01-01 00:00:00.123456', s_col <= '1970-01-01 00:00:00.123456', s_col > '1970-01-01 00:00:00.123456', s_col >= '1970-01-01 00:00:00.123456' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with ms: bare string 1970-01-01 00:00:00.123456 (after the epoch; the literal is exact), s_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.123456' = s_col, '1970-01-01 00:00:00.123456' <> s_col, '1970-01-01 00:00:00.123456' < s_col, '1970-01-01 00:00:00.123456' <= s_col, '1970-01-01 00:00:00.123456' > s_col, '1970-01-01 00:00:00.123456' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = TIMESTAMP '1969-12-31 23:59:59.876544', ns_col <> TIMESTAMP '1969-12-31 23:59:59.876544', ns_col < TIMESTAMP '1969-12-31 23:59:59.876544', ns_col <= TIMESTAMP '1969-12-31 23:59:59.876544', ns_col > TIMESTAMP '1969-12-31 23:59:59.876544', ns_col >= TIMESTAMP '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544' = ns_col, TIMESTAMP '1969-12-31 23:59:59.876544' <> ns_col, TIMESTAMP '1969-12-31 23:59:59.876544' < ns_col, TIMESTAMP '1969-12-31 23:59:59.876544' <= ns_col, TIMESTAMP '1969-12-31 23:59:59.876544' > ns_col, TIMESTAMP '1969-12-31 23:59:59.876544' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1969-12-31 23:59:59.876544', us_col <> TIMESTAMP '1969-12-31 23:59:59.876544', us_col < TIMESTAMP '1969-12-31 23:59:59.876544', us_col <= TIMESTAMP '1969-12-31 23:59:59.876544', us_col > TIMESTAMP '1969-12-31 23:59:59.876544', us_col >= TIMESTAMP '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), us_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544' = us_col, TIMESTAMP '1969-12-31 23:59:59.876544' <> us_col, TIMESTAMP '1969-12-31 23:59:59.876544' < us_col, TIMESTAMP '1969-12-31 23:59:59.876544' <= us_col, TIMESTAMP '1969-12-31 23:59:59.876544' > us_col, TIMESTAMP '1969-12-31 23:59:59.876544' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1969-12-31 23:59:59.876544', ms_col <> TIMESTAMP '1969-12-31 23:59:59.876544', ms_col < TIMESTAMP '1969-12-31 23:59:59.876544', ms_col <= TIMESTAMP '1969-12-31 23:59:59.876544', ms_col > TIMESTAMP '1969-12-31 23:59:59.876544', ms_col >= TIMESTAMP '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), ms_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544' = ms_col, TIMESTAMP '1969-12-31 23:59:59.876544' <> ms_col, TIMESTAMP '1969-12-31 23:59:59.876544' < ms_col, TIMESTAMP '1969-12-31 23:59:59.876544' <= ms_col, TIMESTAMP '1969-12-31 23:59:59.876544' > ms_col, TIMESTAMP '1969-12-31 23:59:59.876544' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1969-12-31 23:59:59.876544', s_col <> TIMESTAMP '1969-12-31 23:59:59.876544', s_col < TIMESTAMP '1969-12-31 23:59:59.876544', s_col <= TIMESTAMP '1969-12-31 23:59:59.876544', s_col > TIMESTAMP '1969-12-31 23:59:59.876544', s_col >= TIMESTAMP '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed TIMESTAMP 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.876544' = s_col, TIMESTAMP '1969-12-31 23:59:59.876544' <> s_col, TIMESTAMP '1969-12-31 23:59:59.876544' < s_col, TIMESTAMP '1969-12-31 23:59:59.876544' <= s_col, TIMESTAMP '1969-12-31 23:59:59.876544' > s_col, TIMESTAMP '1969-12-31 23:59:59.876544' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed CAST 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), ns_col <> CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), ns_col < CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), ns_col <= CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), ns_col > CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), ns_col >= CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed CAST 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) = ns_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) <> ns_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) < ns_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) <= ns_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) > ns_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: typed CAST 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), s_col <> CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), s_col < CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), s_col <= CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), s_col > CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP), s_col >= CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: typed CAST 1969-12-31 23:59:59.876544 (before the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) = s_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) <> s_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) < s_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) <= s_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) > s_col, CAST('1969-12-31 23:59:59.876544' AS TIMESTAMP) >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = '1969-12-31 23:59:59.876544', ns_col <> '1969-12-31 23:59:59.876544', ns_col < '1969-12-31 23:59:59.876544', ns_col <= '1969-12-31 23:59:59.876544', ns_col > '1969-12-31 23:59:59.876544', ns_col >= '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), ns_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544' = ns_col, '1969-12-31 23:59:59.876544' <> ns_col, '1969-12-31 23:59:59.876544' < ns_col, '1969-12-31 23:59:59.876544' <= ns_col, '1969-12-31 23:59:59.876544' > ns_col, '1969-12-31 23:59:59.876544' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = '1969-12-31 23:59:59.876544', us_col <> '1969-12-31 23:59:59.876544', us_col < '1969-12-31 23:59:59.876544', us_col <= '1969-12-31 23:59:59.876544', us_col > '1969-12-31 23:59:59.876544', us_col >= '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), us_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544' = us_col, '1969-12-31 23:59:59.876544' <> us_col, '1969-12-31 23:59:59.876544' < us_col, '1969-12-31 23:59:59.876544' <= us_col, '1969-12-31 23:59:59.876544' > us_col, '1969-12-31 23:59:59.876544' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1969-12-31 23:59:59.876544', ms_col <> '1969-12-31 23:59:59.876544', ms_col < '1969-12-31 23:59:59.876544', ms_col <= '1969-12-31 23:59:59.876544', ms_col > '1969-12-31 23:59:59.876544', ms_col >= '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), ms_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544' = ms_col, '1969-12-31 23:59:59.876544' <> ms_col, '1969-12-31 23:59:59.876544' < ms_col, '1969-12-31 23:59:59.876544' <= ms_col, '1969-12-31 23:59:59.876544' > ms_col, '1969-12-31 23:59:59.876544' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = '1969-12-31 23:59:59.876544', s_col <> '1969-12-31 23:59:59.876544', s_col < '1969-12-31 23:59:59.876544', s_col <= '1969-12-31 23:59:59.876544', s_col > '1969-12-31 23:59:59.876544', s_col >= '1969-12-31 23:59:59.876544' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with ms: bare string 1969-12-31 23:59:59.876544 (before the epoch; the literal is exact), s_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.876544' = s_col, '1969-12-31 23:59:59.876544' <> s_col, '1969-12-31 23:59:59.876544' < s_col, '1969-12-31 23:59:59.876544' <= s_col, '1969-12-31 23:59:59.876544' > s_col, '1969-12-31 23:59:59.876544' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = TIMESTAMP '1970-01-01 00:00:00.5', ns_col <> TIMESTAMP '1970-01-01 00:00:00.5', ns_col < TIMESTAMP '1970-01-01 00:00:00.5', ns_col <= TIMESTAMP '1970-01-01 00:00:00.5', ns_col > TIMESTAMP '1970-01-01 00:00:00.5', ns_col >= TIMESTAMP '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 true false false true false true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.5' = ns_col, TIMESTAMP '1970-01-01 00:00:00.5' <> ns_col, TIMESTAMP '1970-01-01 00:00:00.5' < ns_col, TIMESTAMP '1970-01-01 00:00:00.5' <= ns_col, TIMESTAMP '1970-01-01 00:00:00.5' > ns_col, TIMESTAMP '1970-01-01 00:00:00.5' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 true false false true false true
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1970-01-01 00:00:00.5', us_col <> TIMESTAMP '1970-01-01 00:00:00.5', us_col < TIMESTAMP '1970-01-01 00:00:00.5', us_col <= TIMESTAMP '1970-01-01 00:00:00.5', us_col > TIMESTAMP '1970-01-01 00:00:00.5', us_col >= TIMESTAMP '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 true false false true false true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), us_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.5' = us_col, TIMESTAMP '1970-01-01 00:00:00.5' <> us_col, TIMESTAMP '1970-01-01 00:00:00.5' < us_col, TIMESTAMP '1970-01-01 00:00:00.5' <= us_col, TIMESTAMP '1970-01-01 00:00:00.5' > us_col, TIMESTAMP '1970-01-01 00:00:00.5' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 true false false true false true
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1970-01-01 00:00:00.5', ms_col <> TIMESTAMP '1970-01-01 00:00:00.5', ms_col < TIMESTAMP '1970-01-01 00:00:00.5', ms_col <= TIMESTAMP '1970-01-01 00:00:00.5', ms_col > TIMESTAMP '1970-01-01 00:00:00.5', ms_col >= TIMESTAMP '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 true false false true false true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), ms_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.5' = ms_col, TIMESTAMP '1970-01-01 00:00:00.5' <> ms_col, TIMESTAMP '1970-01-01 00:00:00.5' < ms_col, TIMESTAMP '1970-01-01 00:00:00.5' <= ms_col, TIMESTAMP '1970-01-01 00:00:00.5' > ms_col, TIMESTAMP '1970-01-01 00:00:00.5' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 true false false true false true
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1970-01-01 00:00:00.5', s_col <> TIMESTAMP '1970-01-01 00:00:00.5', s_col < TIMESTAMP '1970-01-01 00:00:00.5', s_col <= TIMESTAMP '1970-01-01 00:00:00.5', s_col > TIMESTAMP '1970-01-01 00:00:00.5', s_col >= TIMESTAMP '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 true false false true false true
+4 true false false true false true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1970-01-01 00:00:00.5' = s_col, TIMESTAMP '1970-01-01 00:00:00.5' <> s_col, TIMESTAMP '1970-01-01 00:00:00.5' < s_col, TIMESTAMP '1970-01-01 00:00:00.5' <= s_col, TIMESTAMP '1970-01-01 00:00:00.5' > s_col, TIMESTAMP '1970-01-01 00:00:00.5' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 true false false true false true
+4 true false false true false true
+5 false true true true false false
+
+# with s: typed CAST 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), ns_col <> CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), ns_col < CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), ns_col <= CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), ns_col > CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), ns_col >= CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 true false false true false true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed CAST 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) = ns_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) <> ns_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) < ns_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) <= ns_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) > ns_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 true false false true false true
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed CAST 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), s_col <> CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), s_col < CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), s_col <= CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), s_col > CAST('1970-01-01 00:00:00.5' AS TIMESTAMP), s_col >= CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 true false false true false true
+4 true false false true false true
+5 false true false false true true
+
+# with s: typed CAST 1970-01-01 00:00:00.5 (after the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) = s_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) <> s_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) < s_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) <= s_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) > s_col, CAST('1970-01-01 00:00:00.5' AS TIMESTAMP) >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 true false false true false true
+4 true false false true false true
+5 false true true true false false
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = '1970-01-01 00:00:00.5', ns_col <> '1970-01-01 00:00:00.5', ns_col < '1970-01-01 00:00:00.5', ns_col <= '1970-01-01 00:00:00.5', ns_col > '1970-01-01 00:00:00.5', ns_col >= '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), ns_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = ns_col, '1970-01-01 00:00:00.5' <> ns_col, '1970-01-01 00:00:00.5' < ns_col, '1970-01-01 00:00:00.5' <= ns_col, '1970-01-01 00:00:00.5' > ns_col, '1970-01-01 00:00:00.5' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = '1970-01-01 00:00:00.5', us_col <> '1970-01-01 00:00:00.5', us_col < '1970-01-01 00:00:00.5', us_col <= '1970-01-01 00:00:00.5', us_col > '1970-01-01 00:00:00.5', us_col >= '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), us_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = us_col, '1970-01-01 00:00:00.5' <> us_col, '1970-01-01 00:00:00.5' < us_col, '1970-01-01 00:00:00.5' <= us_col, '1970-01-01 00:00:00.5' > us_col, '1970-01-01 00:00:00.5' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1970-01-01 00:00:00.5', ms_col <> '1970-01-01 00:00:00.5', ms_col < '1970-01-01 00:00:00.5', ms_col <= '1970-01-01 00:00:00.5', ms_col > '1970-01-01 00:00:00.5', ms_col >= '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), ms_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = ms_col, '1970-01-01 00:00:00.5' <> ms_col, '1970-01-01 00:00:00.5' < ms_col, '1970-01-01 00:00:00.5' <= ms_col, '1970-01-01 00:00:00.5' > ms_col, '1970-01-01 00:00:00.5' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = '1970-01-01 00:00:00.5', s_col <> '1970-01-01 00:00:00.5', s_col < '1970-01-01 00:00:00.5', s_col <= '1970-01-01 00:00:00.5', s_col > '1970-01-01 00:00:00.5', s_col >= '1970-01-01 00:00:00.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true false false true true
+
+# with s: bare string 1970-01-01 00:00:00.5 (after the epoch; the literal is exact), s_col, lit op col
+query IBBBBBB
+SELECT id, '1970-01-01 00:00:00.5' = s_col, '1970-01-01 00:00:00.5' <> s_col, '1970-01-01 00:00:00.5' < s_col, '1970-01-01 00:00:00.5' <= s_col, '1970-01-01 00:00:00.5' > s_col, '1970-01-01 00:00:00.5' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true true true false false
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = TIMESTAMP '1969-12-31 23:59:59.5', ns_col <> TIMESTAMP '1969-12-31 23:59:59.5', ns_col < TIMESTAMP '1969-12-31 23:59:59.5', ns_col <= TIMESTAMP '1969-12-31 23:59:59.5', ns_col > TIMESTAMP '1969-12-31 23:59:59.5', ns_col >= TIMESTAMP '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.5' = ns_col, TIMESTAMP '1969-12-31 23:59:59.5' <> ns_col, TIMESTAMP '1969-12-31 23:59:59.5' < ns_col, TIMESTAMP '1969-12-31 23:59:59.5' <= ns_col, TIMESTAMP '1969-12-31 23:59:59.5' > ns_col, TIMESTAMP '1969-12-31 23:59:59.5' >= ns_col FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = TIMESTAMP '1969-12-31 23:59:59.5', us_col <> TIMESTAMP '1969-12-31 23:59:59.5', us_col < TIMESTAMP '1969-12-31 23:59:59.5', us_col <= TIMESTAMP '1969-12-31 23:59:59.5', us_col > TIMESTAMP '1969-12-31 23:59:59.5', us_col >= TIMESTAMP '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), us_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.5' = us_col, TIMESTAMP '1969-12-31 23:59:59.5' <> us_col, TIMESTAMP '1969-12-31 23:59:59.5' < us_col, TIMESTAMP '1969-12-31 23:59:59.5' <= us_col, TIMESTAMP '1969-12-31 23:59:59.5' > us_col, TIMESTAMP '1969-12-31 23:59:59.5' >= us_col FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = TIMESTAMP '1969-12-31 23:59:59.5', ms_col <> TIMESTAMP '1969-12-31 23:59:59.5', ms_col < TIMESTAMP '1969-12-31 23:59:59.5', ms_col <= TIMESTAMP '1969-12-31 23:59:59.5', ms_col > TIMESTAMP '1969-12-31 23:59:59.5', ms_col >= TIMESTAMP '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), ms_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.5' = ms_col, TIMESTAMP '1969-12-31 23:59:59.5' <> ms_col, TIMESTAMP '1969-12-31 23:59:59.5' < ms_col, TIMESTAMP '1969-12-31 23:59:59.5' <= ms_col, TIMESTAMP '1969-12-31 23:59:59.5' > ms_col, TIMESTAMP '1969-12-31 23:59:59.5' >= ms_col FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = TIMESTAMP '1969-12-31 23:59:59.5', s_col <> TIMESTAMP '1969-12-31 23:59:59.5', s_col < TIMESTAMP '1969-12-31 23:59:59.5', s_col <= TIMESTAMP '1969-12-31 23:59:59.5', s_col > TIMESTAMP '1969-12-31 23:59:59.5', s_col >= TIMESTAMP '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed TIMESTAMP 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, TIMESTAMP '1969-12-31 23:59:59.5' = s_col, TIMESTAMP '1969-12-31 23:59:59.5' <> s_col, TIMESTAMP '1969-12-31 23:59:59.5' < s_col, TIMESTAMP '1969-12-31 23:59:59.5' <= s_col, TIMESTAMP '1969-12-31 23:59:59.5' > s_col, TIMESTAMP '1969-12-31 23:59:59.5' >= s_col FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed CAST 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), ns_col <> CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), ns_col < CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), ns_col <= CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), ns_col > CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), ns_col >= CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed CAST 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), ns_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) = ns_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) <> ns_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) < ns_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) <= ns_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) > ns_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) >= ns_col FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: typed CAST 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), s_col <> CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), s_col < CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), s_col <= CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), s_col > CAST('1969-12-31 23:59:59.5' AS TIMESTAMP), s_col >= CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 true false false true false true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: typed CAST 1969-12-31 23:59:59.5 (before the epoch; the literal is truncated), s_col, lit op col
+query IBBBBBB
+SELECT id, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) = s_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) <> s_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) < s_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) <= s_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) > s_col, CAST('1969-12-31 23:59:59.5' AS TIMESTAMP) >= s_col FROM tr ORDER BY id;
+----
+1 true false false true false true
+2 true false false true false true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), ns_col, col op lit
+query IBBBBBB
+SELECT id, ns_col = '1969-12-31 23:59:59.5', ns_col <> '1969-12-31 23:59:59.5', ns_col < '1969-12-31 23:59:59.5', ns_col <= '1969-12-31 23:59:59.5', ns_col > '1969-12-31 23:59:59.5', ns_col >= '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), ns_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = ns_col, '1969-12-31 23:59:59.5' <> ns_col, '1969-12-31 23:59:59.5' < ns_col, '1969-12-31 23:59:59.5' <= ns_col, '1969-12-31 23:59:59.5' > ns_col, '1969-12-31 23:59:59.5' >= ns_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), us_col, col op lit
+query IBBBBBB
+SELECT id, us_col = '1969-12-31 23:59:59.5', us_col <> '1969-12-31 23:59:59.5', us_col < '1969-12-31 23:59:59.5', us_col <= '1969-12-31 23:59:59.5', us_col > '1969-12-31 23:59:59.5', us_col >= '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), us_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = us_col, '1969-12-31 23:59:59.5' <> us_col, '1969-12-31 23:59:59.5' < us_col, '1969-12-31 23:59:59.5' <= us_col, '1969-12-31 23:59:59.5' > us_col, '1969-12-31 23:59:59.5' >= us_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), ms_col, col op lit
+query IBBBBBB
+SELECT id, ms_col = '1969-12-31 23:59:59.5', ms_col <> '1969-12-31 23:59:59.5', ms_col < '1969-12-31 23:59:59.5', ms_col <= '1969-12-31 23:59:59.5', ms_col > '1969-12-31 23:59:59.5', ms_col >= '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true false false true true
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), ms_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = ms_col, '1969-12-31 23:59:59.5' <> ms_col, '1969-12-31 23:59:59.5' < ms_col, '1969-12-31 23:59:59.5' <= ms_col, '1969-12-31 23:59:59.5' > ms_col, '1969-12-31 23:59:59.5' >= ms_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true true true false false
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), s_col, col op lit
+query IBBBBBB
+SELECT id, s_col = '1969-12-31 23:59:59.5', s_col <> '1969-12-31 23:59:59.5', s_col < '1969-12-31 23:59:59.5', s_col <= '1969-12-31 23:59:59.5', s_col > '1969-12-31 23:59:59.5', s_col >= '1969-12-31 23:59:59.5' FROM tr ORDER BY id;
+----
+1 false true true true false false
+2 false true true true false false
+3 false true false false true true
+4 false true false false true true
+5 false true false false true true
+
+# with s: bare string 1969-12-31 23:59:59.5 (before the epoch; the literal is exact), s_col, lit op col
+query IBBBBBB
+SELECT id, '1969-12-31 23:59:59.5' = s_col, '1969-12-31 23:59:59.5' <> s_col, '1969-12-31 23:59:59.5' < s_col, '1969-12-31 23:59:59.5' <= s_col, '1969-12-31 23:59:59.5' > s_col, '1969-12-31 23:59:59.5' >= s_col FROM tr ORDER BY id;
+----
+1 false true false false true true
+2 false true false false true true
+3 false true true true false false
+4 false true true true false false
+5 false true true true false false
+
+# `us`: the literal is truncated to .123456, so it equals the column; the bare string is exact
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+query BB
+SELECT
+  ns_col = TIMESTAMP '1970-01-01 00:00:00.123456789' AS typed,
+  ns_col = '1970-01-01 00:00:00.123456789' AS bare
+FROM tr WHERE id = 4;
+----
+true false
+
+# `s`: 23:59:59.5 becomes 23:59:59, which is the -1 s value; the bare string is not
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+query BBBB
+SELECT
+  ns_col = TIMESTAMP '1969-12-31 23:59:59.5' AS ns_typed,
+  ns_col = '1969-12-31 23:59:59.5' AS ns_bare,
+  s_col = TIMESTAMP '1969-12-31 23:59:59.5' AS s_typed,
+  s_col = '1969-12-31 23:59:59.5' AS s_bare
+FROM tr WHERE id = 1;
+----
+true false true false
+
+# an explicit precision is never truncated by the setting
+query BBBB
+SELECT
+  ns_col = TIMESTAMP(9) '1969-12-31 23:59:59.5' AS eq9,
+  ns_col < TIMESTAMP(9) '1969-12-31 23:59:59.5' AS lt9,
+  ns_col = TIMESTAMP(0) '1969-12-31 23:59:59.5' AS eq0,
+  s_col = TIMESTAMP(3) '1969-12-31 23:59:59.5' AS eq3
+FROM tr WHERE id = 1;
+----
+false true true false
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;

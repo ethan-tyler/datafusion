@@ -1085,8 +1085,9 @@ pub fn comparison_coercion_with_session_timezone(
 /// counts milliseconds, so it is not coerced to a coarser unit than that.
 ///
 /// Unlike [`date_timestamp_comparison_coercion`], the result is a type the
-/// values can be returned as, so it keeps the time zone. Used by functions such
-/// as `greatest` and `least` whose result type is the coerced type.
+/// values can be returned as, so it keeps the time zone. Used where the coerced
+/// type is the type of a result: [`type_union_coercion`] (`UNION`, `CASE`,
+/// `COALESCE`) and functions such as `greatest` and `least`.
 pub fn date_timestamp_value_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
@@ -1108,8 +1109,7 @@ pub fn date_timestamp_value_coercion(
 /// of [`date_timestamp_value_coercion`], which is only suitable as the type
 /// both sides of a comparison are cast to, not as the type of a result.
 ///
-/// Used by [`comparison_coercion`]. Other contexts, such as
-/// [`type_union_coercion`], keep coercing to nanoseconds.
+/// Used by [`comparison_coercion`].
 fn date_timestamp_comparison_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
@@ -2118,6 +2118,9 @@ fn is_time_with_valid_unit(datatype: &DataType) -> bool {
 /// - If only one has a timezone, coerce the other to match
 /// - If both have a timezone, coerce to the left type
 /// - "UTC" and "+00:00" are considered equivalent
+///
+/// A `Date32`/`Date64` with a timestamp is coerced to the timestamp's unit and
+/// time zone, see [`date_timestamp_value_coercion`].
 fn temporal_coercion_nonstrict_timezone(
     lhs_type: &DataType,
     rhs_type: &DataType,
@@ -2138,7 +2141,10 @@ fn temporal_coercion_nonstrict_timezone(
 
             Some(Timestamp(unit, tz))
         }
-        _ => temporal_coercion(lhs_type, rhs_type),
+        // A date joins the timestamp in its unit and time zone, rather than
+        // forcing nanoseconds, which cannot hold every date
+        _ => date_timestamp_value_coercion(lhs_type, rhs_type)
+            .or_else(|| temporal_coercion(lhs_type, rhs_type)),
     }
 }
 

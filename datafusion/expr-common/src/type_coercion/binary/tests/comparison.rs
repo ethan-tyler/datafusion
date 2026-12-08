@@ -1258,10 +1258,11 @@ fn test_date_timestamp_comparison_coercion_keeps_timestamp_unit() -> Result<()> 
         }
     }
 
-    // Contexts that unify rather than compare keep using nanoseconds
+    // Contexts that unify rather than compare keep the time zone as well, see
+    // `test_date_timestamp_union_coercion_keeps_timestamp_unit_and_time_zone`
     assert_eq!(
         type_union_coercion(&DataType::Date32, &DataType::Timestamp(Microsecond, None)),
-        Some(DataType::Timestamp(Nanosecond, None))
+        Some(DataType::Timestamp(Microsecond, None))
     );
     Ok(())
 }
@@ -1298,4 +1299,50 @@ fn test_date_timestamp_value_coercion_keeps_timestamp_unit_and_time_zone() {
         date_timestamp_value_coercion(&DataType::Int32, &DataType::Date32),
         None
     );
+}
+
+#[test]
+fn test_date_timestamp_union_coercion_keeps_timestamp_unit_and_time_zone() {
+    let utc: Option<Arc<str>> = Some("UTC".into());
+    for unit in [Second, Millisecond, Microsecond, Nanosecond] {
+        for tz in [None, utc.clone()] {
+            let timestamp = DataType::Timestamp(unit, tz.clone());
+            let date64_unit = if unit == Second { Millisecond } else { unit };
+            for (date, expected_unit) in
+                [(DataType::Date32, unit), (DataType::Date64, date64_unit)]
+            {
+                let expected = Some(DataType::Timestamp(expected_unit, tz.clone()));
+                assert_eq!(type_union_coercion(&timestamp, &date), expected);
+                assert_eq!(type_union_coercion(&date, &timestamp), expected);
+                // `COALESCE`, `NVL` and the like
+                let types = [timestamp.clone(), date.clone()];
+                assert_eq!(
+                    try_type_union_resolution(&types).unwrap(),
+                    vec![expected.clone().unwrap(); 2]
+                );
+            }
+        }
+    }
+
+    // The finer of two timestamps still wins, and a date does not coarsen it
+    assert_eq!(
+        try_type_union_resolution(&[
+            DataType::Timestamp(Nanosecond, None),
+            DataType::Date32,
+            DataType::Timestamp(Microsecond, utc.clone()),
+        ])
+        .unwrap(),
+        vec![DataType::Timestamp(Nanosecond, utc.clone()); 3]
+    );
+
+    // Arithmetic, which is not a union, is unchanged
+    let (lhs, rhs) = BinaryTypeCoercer::new(
+        &DataType::Date32,
+        &Operator::Minus,
+        &DataType::Timestamp(Microsecond, None),
+    )
+    .get_input_types()
+    .unwrap();
+    assert_eq!(lhs, DataType::Timestamp(Nanosecond, None));
+    assert_eq!(rhs, DataType::Timestamp(Nanosecond, None));
 }

@@ -135,11 +135,29 @@ good value.
 `unit` comes from the optional precision `p` on the two `TIMESTAMP` rows. Use
 `0`, `3`, `6` or `9` for `Second`, `Millisecond`, `Microsecond` or `Nanosecond`.
 DataFusion rejects each other value of `p`. If you omit `p`, the unit is
-`Nanosecond`. The precision goes after `TIMESTAMPTZ`, but before
+`Nanosecond`, unless you set [`datafusion.execution.default_timestamp_unit`] to
+`s`, `ms` or `us`. That also applies to `CAST(x AS TIMESTAMP)`. A precision you
+write always wins. The precision goes after `TIMESTAMPTZ`, but before
 `WITH TIME ZONE`: use `TIMESTAMPTZ(3)` or `TIMESTAMP(3) WITH TIME ZONE`.
 `DATE`, `TIME` and `INTERVAL` do not accept a precision.
 
+`Nanosecond` cannot hold dates before 1677 or after 2262, so a value like
+`TIMESTAMP '9999-12-31'` fails to plan in `COALESCE`, `CASE`, `UNION` and most
+other places. With `SET datafusion.execution.default_timestamp_unit = 'us'` it
+works, as `TIMESTAMP(6)` does.
+
+With a coarser unit, a typed literal or a cast written without a precision
+(`TIMESTAMP '...'`, `CAST(x AS TIMESTAMP)`) is a timestamp of that unit, so it
+is truncated, not rounded, to it, also before it is compared with a timestamp of a
+finer unit. For example, with `us`, a `Timestamp(ns)` column holding
+`00:00:00.123456000` is equal to `TIMESTAMP '1970-01-01 00:00:00.123456789'`.
+A bare string compared with a timestamp, `col = '1970-01-01 00:00:00.123456789'`,
+is not truncated and is compared exactly, so it is not equal. For an exact
+comparison with a coarse unit, use a bare string or a precision written out,
+such as `TIMESTAMP(9) '...'`.
+
 [`datafusion.execution.time_zone`]: ../configs.md
+[`datafusion.execution.default_timestamp_unit`]: ../configs.md
 [issue #25166]: https://github.com/apache/datafusion/issues/25166
 
 ## Boolean Types

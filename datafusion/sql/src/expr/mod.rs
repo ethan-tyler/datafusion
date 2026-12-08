@@ -1305,10 +1305,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let expr = self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
 
         // numeric constants are treated as seconds (rather as nanoseconds)
-        // to align with postgres / duckdb semantics
+        // to align with postgres / duckdb semantics. That holds for a
+        // `TIMESTAMP` with no precision whatever unit the session defaults to,
+        // but not for an explicit `TIMESTAMP(0 | 3 | 6)`, which counts its own unit.
+        let unqualified = matches!(data_type, SQLDataType::Timestamp(None, _));
         let expr = match dt.data_type() {
-            DataType::Timestamp(TimeUnit::Nanosecond, tz)
-                if expr.get_type(schema)? == DataType::Int64 =>
+            DataType::Timestamp(unit, tz)
+                if (unqualified || *unit == TimeUnit::Nanosecond)
+                    && expr.get_type(schema)? == DataType::Int64 =>
             {
                 Expr::Cast(Cast::new(
                     Box::new(expr),

@@ -17,6 +17,7 @@ use crate::parquet_config::{
 use crate::parsers::{CompressionTypeVariant, CsvQuoteStyle};
 use crate::utils::get_available_parallelism;
 use crate::{DataFusionError, Result};
+use arrow::datatypes::TimeUnit;
 #[cfg(feature = "parquet_encryption")]
 use hex;
 use std::any::Any;
@@ -944,6 +945,13 @@ config_namespace! {
         /// This is also used to interpret timezone-naive timestamps in
         /// comparisons and subtraction with timezone-aware timestamps.
         pub time_zone: Option<ConfigTimeZone>, default = None
+
+        /// The time unit of a `TIMESTAMP` or `TIMESTAMPTZ` type, or of a cast to one, written without a precision: `s`, `ms`, `us` or `ns`.
+        ///
+        /// The default, `ns`, cannot hold dates before 1677 or after 2262, which `us` can. A precision written out, as in `TIMESTAMP(6)`, always wins.
+        ///
+        /// A typed literal or a cast without a precision (`TIMESTAMP '...'`, `CAST(x AS TIMESTAMP)`) is truncated, not rounded, to this unit, also before it is compared with a timestamp of a finer unit. A bare string compared with a timestamp (`col = '...'`) is not truncated and stays exact. For an exact comparison with a coarse unit, use a bare string or a precision written out, such as `TIMESTAMP(9) '...'`.
+        pub default_timestamp_unit: ConfigTimeUnit, default = ConfigTimeUnit::Nanosecond
 
         /// Parquet options
         pub parquet: ParquetOptions, default = Default::default()
@@ -2044,6 +2052,75 @@ impl From<ConfigDurationFormat> for arrow::util::display::DurationFormat {
             ConfigDurationFormat::Iso8601 => {
                 arrow::util::display::DurationFormat::ISO8601
             }
+        }
+    }
+}
+
+/// A timestamp time unit that is validated when it is set, used for
+/// [`ExecutionOptions::default_timestamp_unit`].
+///
+/// Accepts `s`, `ms`, `us` and `ns`, in any case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigTimeUnit {
+    Second,
+    Millisecond,
+    Microsecond,
+    Nanosecond,
+}
+
+impl FromStr for ConfigTimeUnit {
+    type Err = DataFusionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "s" => Ok(Self::Second),
+            "ms" => Ok(Self::Millisecond),
+            "us" => Ok(Self::Microsecond),
+            "ns" => Ok(Self::Nanosecond),
+            _ => {
+                _config_err!("Invalid time unit: {s}. Valid values are s, ms, us and ns")
+            }
+        }
+    }
+}
+
+impl Display for ConfigTimeUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Second => "s",
+            Self::Millisecond => "ms",
+            Self::Microsecond => "us",
+            Self::Nanosecond => "ns",
+        })
+    }
+}
+
+impl ConfigField for ConfigTimeUnit {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        v.some(key, self, description)
+    }
+
+    /// Parses before assigning, so an invalid value leaves the current one.
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        if !key.is_empty() {
+            return _config_err!(
+                "Config field is a scalar ConfigTimeUnit and does not have nested field \"{}\"",
+                key
+            );
+        }
+
+        *self = value.parse()?;
+        Ok(())
+    }
+}
+
+impl From<ConfigTimeUnit> for TimeUnit {
+    fn from(unit: ConfigTimeUnit) -> Self {
+        match unit {
+            ConfigTimeUnit::Second => Self::Second,
+            ConfigTimeUnit::Millisecond => Self::Millisecond,
+            ConfigTimeUnit::Microsecond => Self::Microsecond,
+            ConfigTimeUnit::Nanosecond => Self::Nanosecond,
         }
     }
 }
@@ -5116,6 +5193,61 @@ mod tests {
         assert_eq!(
             config.execution.time_zone.as_ref().map(|tz| tz.as_str()),
             Some("UTC")
+        );
+    }
+
+    #[test]
+    fn test_execution_default_timestamp_unit() {
+        use crate::config::{ConfigOptions, ConfigTimeUnit};
+        use arrow::datatypes::TimeUnit;
+
+        const KEY: &str = "datafusion.execution.default_timestamp_unit";
+        let mut config = ConfigOptions::default();
+        assert_eq!(
+            config.execution.default_timestamp_unit,
+            ConfigTimeUnit::Nanosecond
+        );
+
+        // Any case, and the value is displayed in lower case
+        for (value, unit, arrow_unit) in [
+            ("s", ConfigTimeUnit::Second, TimeUnit::Second),
+            ("ms", ConfigTimeUnit::Millisecond, TimeUnit::Millisecond),
+            ("us", ConfigTimeUnit::Microsecond, TimeUnit::Microsecond),
+            ("ns", ConfigTimeUnit::Nanosecond, TimeUnit::Nanosecond),
+            ("MS", ConfigTimeUnit::Millisecond, TimeUnit::Millisecond),
+            ("Us", ConfigTimeUnit::Microsecond, TimeUnit::Microsecond),
+        ] {
+            config.set(KEY, value).unwrap();
+            assert_eq!(config.execution.default_timestamp_unit, unit);
+            assert_eq!(TimeUnit::from(unit), arrow_unit);
+            assert_eq!(unit.to_string(), value.to_lowercase());
+        }
+
+        // A rejected value leaves the previous one in place
+        config.set(KEY, "ms").unwrap();
+        for value in ["", "µs", "m", "sec", "microsecond", " us", "9", "1us"] {
+            let err = config.set(KEY, value).unwrap_err();
+            assert_contains!(err.to_string(), format!("Invalid time unit: {value}."));
+            assert_eq!(
+                config.execution.default_timestamp_unit,
+                ConfigTimeUnit::Millisecond
+            );
+        }
+
+        // RESET restores the default
+        config.reset(KEY).unwrap();
+        assert_eq!(
+            config.execution.default_timestamp_unit,
+            ConfigTimeUnit::Nanosecond
+        );
+
+        // The option has no nested fields
+        config.set(KEY, "us").unwrap();
+        assert!(config.set(&format!("{KEY}.typo"), "ns").is_err());
+        assert!(config.reset(&format!("{KEY}.typo")).is_err());
+        assert_eq!(
+            config.execution.default_timestamp_unit,
+            ConfigTimeUnit::Microsecond
         );
     }
 

@@ -1004,6 +1004,130 @@ fn select_compound_filter() {
     );
 }
 
+/// Plans `SELECT {expr}` with `datafusion.execution.default_timestamp_unit` and
+/// `datafusion.execution.time_zone` set, returning the plan and the type of `expr`.
+fn plan_with_default_timestamp_unit(
+    expr: &str,
+    unit: &str,
+    time_zone: Option<&str>,
+) -> (LogicalPlan, DataType) {
+    let mut config = datafusion_common::config::ConfigOptions::default();
+    config
+        .set("datafusion.execution.default_timestamp_unit", unit)
+        .unwrap();
+    if let Some(time_zone) = time_zone {
+        config
+            .set("datafusion.execution.time_zone", time_zone)
+            .unwrap();
+    }
+    let plan = logical_plan_with_config(&format!("SELECT {expr}"), config).unwrap();
+    let data_type = plan.schema().field(0).data_type().clone();
+    (plan, data_type)
+}
+
+#[test]
+fn test_default_timestamp_unit() {
+    use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Second};
+
+    // Written without a precision, so they take the unit of the setting
+    let unqualified = [
+        "TIMESTAMP '2000-01-01'",
+        "CAST('2000-01-01' AS TIMESTAMP)",
+        "'2000-01-01'::TIMESTAMP",
+        "CAST('2000-01-01' AS TIMESTAMP WITHOUT TIME ZONE)",
+        "CAST(1 AS TIMESTAMP)",
+        "CAST(NULL AS TIMESTAMP)",
+    ];
+    // Written with one, which the setting does not change
+    let explicit = [
+        ("TIMESTAMP(0) '2000-01-01'", Second),
+        ("TIMESTAMP(3) '2000-01-01'", Millisecond),
+        ("TIMESTAMP(6) '2000-01-01'", Microsecond),
+        ("TIMESTAMP(9) '2000-01-01'", Nanosecond),
+        ("CAST('2000-01-01' AS TIMESTAMP(3))", Millisecond),
+        ("CAST(1 AS TIMESTAMP(6))", Microsecond),
+    ];
+
+    for (setting, unit) in [
+        ("ns", Nanosecond),
+        ("NS", Nanosecond),
+        ("us", Microsecond),
+        ("ms", Millisecond),
+        ("s", Second),
+    ] {
+        for expr in unqualified {
+            let (_, data_type) = plan_with_default_timestamp_unit(expr, setting, None);
+            assert_eq!(
+                data_type,
+                DataType::Timestamp(unit, None),
+                "{expr} with {setting}"
+            );
+        }
+        for (expr, unit) in explicit {
+            let (_, data_type) = plan_with_default_timestamp_unit(expr, setting, None);
+            assert_eq!(
+                data_type,
+                DataType::Timestamp(unit, None),
+                "{expr} with {setting}"
+            );
+        }
+    }
+
+    // `TIMESTAMPTZ` takes the session time zone, as before, in the unit of the setting
+    let tz = Some("+08:00");
+    for (expr, unit) in [
+        ("TIMESTAMPTZ '2000-01-01'", Microsecond),
+        (
+            "CAST('2000-01-01' AS TIMESTAMP WITH TIME ZONE)",
+            Microsecond,
+        ),
+        ("TIMESTAMPTZ(3) '2000-01-01'", Millisecond),
+        ("TIMESTAMP '2000-01-01'", Microsecond),
+    ] {
+        let (_, data_type) = plan_with_default_timestamp_unit(expr, "us", tz);
+        let tz = if expr.contains("TZ") || expr.contains("WITH") {
+            Some("+08:00".into())
+        } else {
+            None
+        };
+        assert_eq!(data_type, DataType::Timestamp(unit, tz), "{expr}");
+    }
+}
+
+#[test]
+fn test_default_timestamp_unit_numeric_cast_counts_seconds() {
+    // A number cast to a `TIMESTAMP` with no precision is in seconds, whatever
+    // unit the session defaults to. An explicit precision counts its own unit,
+    // which is why `TIMESTAMP(9)` keeps its seconds as it always has.
+    for (setting, unit) in [("ns", "ns"), ("us", "µs"), ("ms", "ms"), ("s", "s")] {
+        let (plan, _) =
+            plan_with_default_timestamp_unit("CAST(1 AS TIMESTAMP)", setting, None);
+        assert_eq!(
+            plan.to_string(),
+            format!(
+                "Projection: CAST(CAST(Int64(1) AS Timestamp(s)) AS Timestamp({unit}))\n  EmptyRelation: rows=1"
+            ),
+            "with {setting}"
+        );
+
+        let (plan, _) =
+            plan_with_default_timestamp_unit("CAST(1 AS TIMESTAMP(6))", setting, None);
+        assert_eq!(
+            plan.to_string(),
+            "Projection: CAST(Int64(1) AS Timestamp(µs))\n  EmptyRelation: rows=1",
+            "with {setting}"
+        );
+
+        let (plan, _) =
+            plan_with_default_timestamp_unit("CAST(1 AS TIMESTAMP(9))", setting, None);
+        assert_eq!(
+            plan.to_string(),
+            "Projection: CAST(CAST(Int64(1) AS Timestamp(s)) AS Timestamp(ns))\n  EmptyRelation: rows=1",
+            "with {setting}"
+        );
+    }
+}
+
 #[test]
 fn test_timestamp_filter() {
     let sql = "SELECT state FROM person WHERE birth_date < CAST (158412331400600000 as timestamp)";

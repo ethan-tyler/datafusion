@@ -792,7 +792,14 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                     Some(0) => TimeUnit::Second,
                     Some(3) => TimeUnit::Millisecond,
                     Some(6) => TimeUnit::Microsecond,
-                    None | Some(9) => TimeUnit::Nanosecond,
+                    Some(9) => TimeUnit::Nanosecond,
+                    // No precision: the unit the session defaults to
+                    None => self
+                        .context_provider
+                        .options()
+                        .execution
+                        .default_timestamp_unit
+                        .into(),
                     _ => unreachable!(),
                 };
                 Ok(DataType::Timestamp(precision, tz.map(Into::into)))
