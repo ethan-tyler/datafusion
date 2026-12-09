@@ -18,7 +18,6 @@ use arrow::datatypes::{
     MIN_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL256_FOR_EACH_PRECISION, TimeUnit,
 };
 use datafusion_common::rounding::{alter_fp_rounding_mode, next_down, next_up};
-use datafusion_common::scalar::cast_array_with_options;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, assert_eq_or_internal_err,
     assert_or_internal_err, internal_err,
@@ -1734,17 +1733,18 @@ pub fn cardinality_ratio(initial_interval: &Interval, final_interval: &Interval)
     }
 }
 
-/// Cast scalar value to the given data type with the cast of an expression, so that the
-/// bounds of a cast are the bounds of what the cast gives. That is an arrow kernel, except
-/// for a `DATE` cast to a timestamp with a time zone, see [`cast_array_with_options`].
+/// Cast scalar value to the given data type as the cast of an expression does, so that the
+/// bounds of a cast are the bounds of what the cast gives: it is
+/// [`ScalarValue::cast_to_with_options`], the cast of constant folding and of `evaluate`
+/// on a literal. That maps the fields of a struct by name, and gives a `DATE` cast to a
+/// timestamp with a time zone, also inside a list or a struct, the instant that the date
+/// has on its own, see [`datafusion_common::scalar::cast_array_with_options`].
 fn cast_scalar_value(
     value: &ScalarValue,
     data_type: &DataType,
     cast_options: &CastOptions,
 ) -> Result<ScalarValue> {
-    let cast_array =
-        cast_array_with_options(&value.to_array()?, data_type, cast_options)?;
-    ScalarValue::try_from_array(&cast_array, 0)
+    value.cast_to_with_options(data_type, cast_options)
 }
 
 /// An [Interval] that also tracks null status using a boolean interval.

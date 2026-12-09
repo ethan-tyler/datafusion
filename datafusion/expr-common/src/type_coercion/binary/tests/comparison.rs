@@ -1302,6 +1302,124 @@ fn test_date_timestamp_value_coercion_keeps_timestamp_unit_and_time_zone() {
 }
 
 #[test]
+fn test_string_timestamp_union_coercion_follows_the_session_unit() {
+    let utc: Option<Arc<str>> = Some("UTC".into());
+    for string in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        for unit in [Second, Millisecond, Microsecond, Nanosecond] {
+            for tz in [None, utc.clone()] {
+                let timestamp = DataType::Timestamp(unit, tz.clone());
+                // With the default `ns` the string is read as nanoseconds, as it
+                // always was, whatever the unit of the timestamp
+                let legacy = Some(DataType::Timestamp(Nanosecond, tz.clone()));
+                assert_eq!(type_union_coercion(&timestamp, &string), legacy);
+                assert_eq!(type_union_coercion(&string, &timestamp), legacy);
+                for (lhs, rhs) in [(&timestamp, &string), (&string, &timestamp)] {
+                    assert_eq!(
+                        type_union_coercion_with_session_unit(lhs, rhs, Nanosecond),
+                        legacy
+                    );
+                    // With another unit it is a timestamp of the unit and time zone
+                    // of the timestamp, not of nanoseconds, which cannot hold every date
+                    for setting in [Second, Millisecond, Microsecond] {
+                        assert_eq!(
+                            type_union_coercion_with_session_unit(lhs, rhs, setting),
+                            Some(timestamp.clone()),
+                            "{timestamp} and {string} with {setting:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A comparison is not a union: the string is still coerced to nanoseconds
+    // for the planner to rewrite, see `retarget_timestamp_literal`
+    assert_eq!(
+        comparison_coercion(&DataType::Timestamp(Microsecond, None), &DataType::Utf8),
+        Some(DataType::Timestamp(Nanosecond, None))
+    );
+    // and the other temporal types are as they were, with any setting
+    for setting in [Second, Microsecond, Nanosecond] {
+        assert_eq!(
+            type_union_coercion_with_session_unit(
+                &DataType::Date32,
+                &DataType::Utf8,
+                setting
+            ),
+            Some(DataType::Date32)
+        );
+        assert_eq!(
+            type_union_coercion_with_session_unit(
+                &DataType::Time64(Microsecond),
+                &DataType::Utf8,
+                setting
+            ),
+            Some(DataType::Time64(Microsecond))
+        );
+    }
+}
+
+#[test]
+fn test_string_timestamp_union_resolution_follows_the_session_unit() {
+    let micros = DataType::Timestamp(Microsecond, Some("UTC".into()));
+    let seconds = DataType::Timestamp(Second, Some("UTC".into()));
+    // `COALESCE`, `NVL` and the like: with the default `ns`, a string next to a
+    // timestamp is not unified, as it never was
+    for types in [
+        vec![micros.clone(), DataType::Utf8],
+        vec![DataType::Utf8, micros.clone()],
+        vec![DataType::Null, micros.clone(), DataType::Utf8View],
+    ] {
+        assert_eq!(type_union_resolution(&types), None, "{types:?}");
+        assert_eq!(
+            type_union_resolution_with_session_unit(&types, Nanosecond),
+            None
+        );
+        assert!(try_type_union_resolution(&types).is_err());
+        assert!(try_type_union_resolution_with_session_unit(&types, Nanosecond).is_err());
+        // with another unit, the timestamp's type, for every argument
+        assert_eq!(
+            type_union_resolution_with_session_unit(&types, Microsecond),
+            Some(micros.clone())
+        );
+        assert_eq!(
+            try_type_union_resolution_with_session_unit(&types, Second).unwrap(),
+            vec![micros.clone(); types.len()]
+        );
+    }
+    // the finer of the timestamps wins, and the string follows
+    assert_eq!(
+        type_union_resolution_with_session_unit(
+            &[seconds.clone(), DataType::Utf8, micros.clone()],
+            Millisecond
+        ),
+        Some(micros.clone())
+    );
+    // a string with no timestamp, and the other pairs, are as they were
+    assert_eq!(
+        type_union_resolution_with_session_unit(
+            &[DataType::Utf8, DataType::LargeUtf8],
+            Microsecond
+        ),
+        type_union_resolution(&[DataType::Utf8, DataType::LargeUtf8])
+    );
+    assert_eq!(
+        type_union_resolution_with_session_unit(
+            &[DataType::Date32, DataType::Utf8],
+            Microsecond
+        ),
+        type_union_resolution(&[DataType::Date32, DataType::Utf8])
+    );
+    assert_eq!(
+        type_union_resolution_with_session_unit(
+            &[DataType::Int64, DataType::Utf8],
+            Microsecond
+        ),
+        type_union_resolution(&[DataType::Int64, DataType::Utf8])
+    );
+}
+
+#[test]
 fn test_date_timestamp_union_coercion_keeps_timestamp_unit_and_time_zone() {
     let utc: Option<Arc<str>> = Some("UTC".into());
     for unit in [Second, Millisecond, Microsecond, Nanosecond] {

@@ -165,15 +165,22 @@ fn local_datetime_to_utc(local: NaiveDateTime, tz: Option<&Tz>) -> Option<NaiveD
 /// twice is where they differ: Arrow picks the later instant, this function the earlier
 /// one (America/Havana on 2024-11-03: `00:00 -04:00`, not `00:00 -05:00`).
 ///
-/// Where it is used: a cast of a literal ([`ScalarValue::cast_to_with_options`]), a cast
-/// of an array (`ColumnarValue::cast_to`), and the bounds of a cast
-/// (`Interval::cast_to`), so that constant folding, execution and interval analysis give
-/// the same instant for a top-level `Date32`/`Date64` value.
+/// Where it is used: a cast of a literal ([`ScalarValue::cast_to_with_options`]), which is
+/// also what the bounds of a cast (`Interval::cast_to`) call, and a cast of an array
+/// (`ColumnarValue::cast_to`), so that constant folding, execution and interval analysis
+/// give the same instant for a top-level `Date32`/`Date64` value.
 ///
-/// It does not apply to dates inside a nested type. A list, struct, map or dictionary of
-/// dates cast to the same type of zoned timestamps goes to Arrow, directly or through
-/// `nested_struct::cast_column`, and gets Arrow's later instant of an overlap. Constant
-/// folding and execution both cast it with Arrow, so they agree with each other.
+/// The same policy applies to dates inside a list, large list, fixed-size list, struct,
+/// map or dictionary (see [`cast_nested_dates_to_zoned_timestamps`]), so one value gets the
+/// same instant whether it is cast on its own or inside a nested value. Anything else,
+/// including a nested type that holds no such date, is cast by Arrow, as is a list view,
+/// a run-end encoded array and a union of dates.
+///
+/// A struct is cast here by the position of its fields, as Arrow does. The cast that
+/// matches the fields by name (`nested_struct::cast_column`, which `ScalarValue::cast_to_with_options`
+/// and `ColumnarValue::cast_to` use for a type with a struct) calls this function for the
+/// values of each field, so a caller that needs the name-based cast must not call this
+/// function on the struct itself.
 pub fn cast_array_with_options(
     array: &dyn Array,
     to_type: &DataType,
@@ -218,7 +225,143 @@ pub fn cast_array_with_options(
             ),
         };
     }
+    if holds_date_to_zoned_timestamp(array.data_type(), to_type) {
+        return cast_nested_dates_to_zoned_timestamps(array, to_type, cast_options);
+    }
     Ok(cast_with_options(array, to_type, cast_options)?)
+}
+
+/// Returns whether casting `from` to `to` casts a `Date32` or `Date64` to a timestamp with
+/// a time zone Arrow can parse, at the top level or inside the list, large list,
+/// fixed-size list, struct, map or dictionary that both types share.
+fn holds_date_to_zoned_timestamp(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(tz))) => {
+            tz.parse::<Tz>().is_ok()
+        }
+        (DataType::List(from), DataType::List(to))
+        | (DataType::LargeList(from), DataType::LargeList(to)) => {
+            holds_date_to_zoned_timestamp(from.data_type(), to.data_type())
+        }
+        (
+            DataType::FixedSizeList(from, from_size),
+            DataType::FixedSizeList(to, to_size),
+        ) if from_size == to_size => {
+            holds_date_to_zoned_timestamp(from.data_type(), to.data_type())
+        }
+        // Arrow casts the fields of a struct by position
+        (DataType::Struct(from), DataType::Struct(to)) if from.len() == to.len() => {
+            from.iter().zip(to.iter()).any(|(from, to)| {
+                holds_date_to_zoned_timestamp(from.data_type(), to.data_type())
+            })
+        }
+        (DataType::Map(from, _), DataType::Map(to, _)) => {
+            holds_date_to_zoned_timestamp(from.data_type(), to.data_type())
+        }
+        (DataType::Dictionary(_, from), DataType::Dictionary(_, to)) => {
+            holds_date_to_zoned_timestamp(from, to)
+        }
+        (DataType::Dictionary(_, from), to) => holds_date_to_zoned_timestamp(from, to),
+        _ => false,
+    }
+}
+
+/// [`cast_array_with_options`] for a container that holds dates cast to a timestamp
+/// with a time zone: the same casts as Arrow, but the values go through
+/// [`cast_array_with_options`] so that each date follows the same policy as a date on its
+/// own. `holds_date_to_zoned_timestamp` has checked that the types have the same shape.
+fn cast_nested_dates_to_zoned_timestamps(
+    array: &dyn Array,
+    to_type: &DataType,
+    cast_options: &CastOptions<'_>,
+) -> Result<ArrayRef> {
+    fn list<O: arrow::array::OffsetSizeTrait>(
+        array: &dyn Array,
+        to: &FieldRef,
+        cast_options: &CastOptions<'_>,
+    ) -> Result<ArrayRef> {
+        let list = array.as_list::<O>();
+        let values =
+            cast_array_with_options(list.values(), to.data_type(), cast_options)?;
+        Ok(Arc::new(GenericListArray::<O>::try_new(
+            Arc::clone(to),
+            list.offsets().clone(),
+            values,
+            list.nulls().cloned(),
+        )?))
+    }
+
+    match (array.data_type(), to_type) {
+        (DataType::List(_), DataType::List(to)) => list::<i32>(array, to, cast_options),
+        (DataType::LargeList(_), DataType::LargeList(to)) => {
+            list::<i64>(array, to, cast_options)
+        }
+        (DataType::FixedSizeList(_, _), DataType::FixedSizeList(to, size)) => {
+            let list = array.as_fixed_size_list();
+            let values =
+                cast_array_with_options(list.values(), to.data_type(), cast_options)?;
+            Ok(Arc::new(FixedSizeListArray::try_new(
+                Arc::clone(to),
+                *size,
+                values,
+                list.nulls().cloned(),
+            )?))
+        }
+        (DataType::Struct(_), DataType::Struct(to)) => {
+            let source = array.as_struct();
+            let columns = source
+                .columns()
+                .iter()
+                .zip(to.iter())
+                .map(|(column, to)| {
+                    cast_array_with_options(column, to.data_type(), cast_options)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new(
+                to.clone(),
+                columns,
+                source.nulls().cloned(),
+            )?))
+        }
+        (DataType::Map(_, _), DataType::Map(to, sorted)) => {
+            let map = array.as_map();
+            let entries =
+                cast_array_with_options(map.entries(), to.data_type(), cast_options)?;
+            Ok(Arc::new(MapArray::try_new(
+                Arc::clone(to),
+                map.offsets().clone(),
+                entries.as_struct().clone(),
+                map.nulls().cloned(),
+                *sorted,
+            )?))
+        }
+        (DataType::Dictionary(_, _), DataType::Dictionary(_, to_value)) => {
+            let dictionary = array.as_any_dictionary();
+            let values = cast_array_with_options(
+                dictionary.values().as_ref(),
+                to_value,
+                cast_options,
+            )?;
+            let result = dictionary.with_values(values);
+            if result.data_type() == to_type {
+                Ok(result)
+            } else {
+                // Only the type of the keys is left to change
+                Ok(cast_with_options(&result, to_type, cast_options)?)
+            }
+        }
+        (DataType::Dictionary(_, _), to) => {
+            let dictionary = array.as_any_dictionary();
+            let values =
+                cast_array_with_options(dictionary.values().as_ref(), to, cast_options)?;
+            Ok(arrow::compute::take(
+                values.as_ref(),
+                dictionary.keys(),
+                None,
+            )?)
+        }
+        _ => Ok(cast_with_options(array, to_type, cast_options)?),
+    }
 }
 
 /// Reads the timestamps of `local` as local time in `tz` and returns them as
@@ -6434,6 +6577,267 @@ mod tests {
                 secs("2024-11-04T00:00:00-05:00"),
             ],
         )
+    }
+
+    /// The leaf timestamps of `array`, as microseconds
+    fn micros(array: &ArrayRef) -> Vec<Option<i64>> {
+        array
+            .as_primitive::<TimestampMicrosecondType>()
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn cast_nested_dates_to_zoned_timestamp_follows_the_policy_of_a_date_on_its_own() {
+        use arrow::array::{Int8Array, StringArray};
+        use arrow::buffer::OffsetBuffer;
+
+        let tz: Arc<str> = Arc::from("America/Havana");
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&tz)));
+        let (days, instants) = havana_dst_dates();
+        // 2024-03-09, the skipped midnight of 2024-03-10, the repeated one of 2024-11-03
+        // and 2024-11-04, in microseconds, and a NULL
+        let expected: Vec<Option<i64>> = instants
+            .iter()
+            .map(|s| Some(s * 1_000_000))
+            .chain([None])
+            .collect();
+        // Arrow's later instant of the repeated midnight, an hour after
+        assert_eq!(expected[2], Some(1_730_606_400_000_000));
+
+        let dates: ArrayRef = Arc::new(Date32Array::from(
+            days.iter()
+                .map(|d| Some(*d))
+                .chain([None])
+                .collect::<Vec<_>>(),
+        ));
+        let item = |data_type: DataType| Arc::new(Field::new("item", data_type, true));
+        let options = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+
+        // On its own
+        let single = cast_array_with_options(dates.as_ref(), &ts, &options).unwrap();
+        assert_eq!(micros(&single), expected);
+
+        // A list, a large list, a fixed-size list
+        let list = ListArray::try_new(
+            item(DataType::Date32),
+            OffsetBuffer::from_lengths([2, 3]),
+            Arc::clone(&dates),
+            None,
+        )
+        .unwrap();
+        let cast =
+            cast_array_with_options(&list, &DataType::List(item(ts.clone())), &options)
+                .unwrap();
+        assert_eq!(cast.data_type(), &DataType::List(item(ts.clone())));
+        assert_eq!(micros(cast.as_list::<i32>().values()), expected);
+        assert_eq!(cast.as_list::<i32>().value_offsets(), list.value_offsets());
+
+        let large = LargeListArray::try_new(
+            item(DataType::Date32),
+            OffsetBuffer::from_lengths([5]),
+            Arc::clone(&dates),
+            None,
+        )
+        .unwrap();
+        let cast = cast_array_with_options(
+            &large,
+            &DataType::LargeList(item(ts.clone())),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(micros(cast.as_list::<i64>().values()), expected);
+
+        let fixed = FixedSizeListArray::try_new(
+            item(DataType::Date32),
+            1,
+            Arc::clone(&dates),
+            None,
+        )
+        .unwrap();
+        let cast = cast_array_with_options(
+            &fixed,
+            &DataType::FixedSizeList(item(ts.clone()), 1),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(micros(cast.as_fixed_size_list().values()), expected);
+
+        // A struct, by position as Arrow does, with the other fields as they are
+        let struct_type = |d: DataType| {
+            DataType::Struct(
+                vec![
+                    Field::new("n", DataType::Int8, true),
+                    Field::new("d", d, true),
+                ]
+                .into(),
+            )
+        };
+        let numbers: ArrayRef = Arc::new(Int8Array::from(vec![
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            None,
+        ]));
+        let structs = StructArray::try_new(
+            vec![
+                Field::new("n", DataType::Int8, true),
+                Field::new("d", DataType::Date32, true),
+            ]
+            .into(),
+            vec![Arc::clone(&numbers), Arc::clone(&dates)],
+            None,
+        )
+        .unwrap();
+        let cast = cast_array_with_options(&structs, &struct_type(ts.clone()), &options)
+            .unwrap();
+        assert_eq!(cast.data_type(), &struct_type(ts.clone()));
+        assert_eq!(micros(cast.as_struct().column(1)), expected);
+        assert_eq!(cast.as_struct().column(0), &numbers);
+
+        // A map, of strings to dates
+        let keys: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"]));
+        let entries = |value: DataType| {
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("keys", DataType::Utf8, false),
+                        Field::new("values", value, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            ))
+        };
+        let map = MapArray::try_new(
+            entries(DataType::Date32),
+            OffsetBuffer::from_lengths([3, 2]),
+            StructArray::try_new(
+                vec![
+                    Field::new("keys", DataType::Utf8, false),
+                    Field::new("values", DataType::Date32, true),
+                ]
+                .into(),
+                vec![keys, Arc::clone(&dates)],
+                None,
+            )
+            .unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let cast = cast_array_with_options(
+            &map,
+            &DataType::Map(entries(ts.clone()), false),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(micros(cast.as_map().values()), expected);
+
+        // A dictionary, to a dictionary, and to the values it holds
+        let keys =
+            Int8Array::from(vec![Some(3), Some(0), Some(2), None, Some(1), Some(2)]);
+        let dictionary: ArrayRef =
+            Arc::new(DictionaryArray::try_new(keys, Arc::clone(&dates)).unwrap());
+        let by_key = |i: usize| expected[i];
+        let expected_rows =
+            vec![by_key(3), by_key(0), by_key(2), None, by_key(1), by_key(2)];
+        let to_dictionary =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(ts.clone()));
+        let cast = cast_array_with_options(dictionary.as_ref(), &to_dictionary, &options)
+            .unwrap();
+        assert_eq!(cast.data_type(), &to_dictionary);
+        let values = cast.as_dictionary::<Int8Type>().values();
+        assert_eq!(micros(values), expected);
+        let rows = cast_with_options(&cast, &ts, &options).unwrap();
+        assert_eq!(micros(&rows), expected_rows);
+        // with other keys
+        let to_wider_keys =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(ts.clone()));
+        let cast = cast_array_with_options(dictionary.as_ref(), &to_wider_keys, &options)
+            .unwrap();
+        assert_eq!(cast.data_type(), &to_wider_keys);
+        assert_eq!(
+            micros(&cast_with_options(&cast, &ts, &options).unwrap()),
+            expected_rows
+        );
+        // and to the values themselves
+        let cast = cast_array_with_options(dictionary.as_ref(), &ts, &options).unwrap();
+        assert_eq!(micros(&cast), expected_rows);
+
+        // A list of structs of dictionaries of dates, with a scalar, through the name
+        // based cast of structs
+        let inner = StructArray::try_new(
+            vec![Field::new("d", dictionary.data_type().clone(), true)].into(),
+            vec![Arc::clone(&dictionary)],
+            None,
+        )
+        .unwrap();
+        let nested_type = |value: DataType| {
+            DataType::List(item(DataType::Struct(
+                vec![Field::new(
+                    "d",
+                    DataType::Dictionary(Box::new(DataType::Int8), Box::new(value)),
+                    true,
+                )]
+                .into(),
+            )))
+        };
+        let nested = ListArray::try_new(
+            item(inner.data_type().clone()),
+            OffsetBuffer::from_lengths([6]),
+            Arc::new(inner),
+            None,
+        )
+        .unwrap();
+        let scalar = ScalarValue::List(Arc::new(nested));
+        let ScalarValue::List(cast) = scalar
+            .cast_to_with_options(&nested_type(ts.clone()), &options)
+            .unwrap()
+        else {
+            panic!("expected a list");
+        };
+        let cast = Arc::clone(cast.values().as_struct().column(0));
+        assert_eq!(
+            micros(&cast_with_options(&cast, &ts, &options).unwrap()),
+            expected_rows
+        );
+
+        // Not what the policy is about: other time zones and no time zone are Arrow's,
+        // and so is a nested type with no date
+        for to in [
+            DataType::List(item(DataType::Timestamp(TimeUnit::Microsecond, None))),
+            DataType::List(item(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some("UTC".into()),
+            ))),
+            DataType::List(item(DataType::Date64)),
+        ] {
+            assert_eq!(
+                cast_array_with_options(&list, &to, &options)
+                    .unwrap()
+                    .to_data(),
+                cast_with_options(&list, &to, &options).unwrap().to_data(),
+                "{to}"
+            );
+        }
+        // A time zone Arrow cannot parse is an error from Arrow, as it is on its own
+        let bad = DataType::List(item(DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some("Not/AZone".into()),
+        )));
+        let arrow_error = cast_with_options(&list, &bad, &options)
+            .unwrap_err()
+            .to_string();
+        let error = cast_array_with_options(&list, &bad, &options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&arrow_error), "{error}");
     }
 
     #[test]

@@ -4077,6 +4077,1990 @@ DROP TABLE p2_dates;
 
 
 ##########
+## B4: a string unified with a timestamp in CASE, UNION, COALESCE, NVL and IFNULL
+##
+## With the default ns the string is read as Timestamp(ns), whatever the unit of the
+## timestamp, as it always was. With another unit it is read as a timestamp of the unit
+## and time zone of the timestamp, so a sentinel date fits, and digits of the string
+## finer than that unit are dropped. It depends on the setting, not on the value.
+##########
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+CREATE TABLE p2_units AS SELECT * FROM (VALUES
+  (1,
+   TIMESTAMP(0) '2000-01-01 00:00:00',
+   TIMESTAMP(3) '2000-01-01 00:00:00.123',
+   TIMESTAMP(6) '2000-01-01 00:00:00.123456',
+   TIMESTAMP(9) '2000-01-01 00:00:00.123456789'),
+  (2,
+   TIMESTAMP(0) '9999-12-31 10:00:00',
+   TIMESTAMP(3) '9999-12-31 10:00:00.123',
+   TIMESTAMP(6) '9999-12-31 10:00:00.123456',
+   CAST(NULL AS TIMESTAMP(9)))
+) AS t(id, s_col, ms_col, us_col, ns_col);
+
+statement ok
+CREATE TABLE p2_nulls AS SELECT CAST(NULL AS TIMESTAMP(0)) AS s_col, CAST(NULL AS TIMESTAMP(3)) AS ms_col, CAST(NULL AS TIMESTAMP(6)) AS us_col, CAST(NULL AS TIMESTAMP(9)) AS ns_col, CAST(NULL AS TIMESTAMP(6)) AS utc_col;
+
+statement ok
+CREATE TABLE p2_tz AS SELECT arrow_cast(t, 'Timestamp(µs, Some("UTC"))') AS t, 1 AS id FROM (SELECT TIMESTAMP(6) '2000-01-01 00:00:00' AS t) AS s;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN s_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE s_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT s_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE s_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ns) 978307200987654321
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ms_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ms_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ms_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ms_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ns) 978307200987654321
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN us_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE us_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT us_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE us_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ns) 978307200987654321
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ns_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ns_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ns_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ns_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ns) 978307200987654321
+
+query error coercion failed|Failed to coerce|Fail to find
+SELECT coalesce(us_col, '2001-01-01 00:00:00') FROM p2_nulls;
+
+query TT
+SELECT arrow_typeof(nvl(us_col, '2001-01-01 00:00:00')), nvl(us_col, '2001-01-01 00:00:00') FROM p2_nulls;
+----
+Utf8View 2001-01-01 00:00:00
+
+query TT
+SELECT arrow_typeof(ifnull(us_col, '2001-01-01 00:00:00')), ifnull(us_col, '2001-01-01 00:00:00') FROM p2_nulls;
+----
+Utf8View 2001-01-01 00:00:00
+
+query error Cannot cast Timestamp|exceeds the representable|Overflow
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE us_col END, 'Int64') FROM p2_units ORDER BY id;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN s_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(s)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE s_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(s)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT s_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(s)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE s_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', s_col)), arrow_cast(coalesce('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', s_col)), arrow_cast(nvl('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', s_col)), arrow_cast(ifnull('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '9999-12-31')), arrow_cast(coalesce(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '9999-12-31')), arrow_cast(nvl(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '9999-12-31')), arrow_cast(ifnull(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE s_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '0001-01-01')), arrow_cast(coalesce(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '0001-01-01')), arrow_cast(nvl(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '0001-01-01')), arrow_cast(ifnull(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE s_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(s) -62135596800
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE s_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200
+253402250400
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT s_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(s) -62135596800
+Timestamp(s) 946684800
+Timestamp(s) 253402214400
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ms_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ms)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ms_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ms)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ms_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ms)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ms_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', ms_col)), arrow_cast(coalesce('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', ms_col)), arrow_cast(nvl('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', ms_col)), arrow_cast(ifnull('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '9999-12-31')), arrow_cast(coalesce(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '9999-12-31')), arrow_cast(nvl(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '9999-12-31')), arrow_cast(ifnull(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE ms_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '0001-01-01')), arrow_cast(coalesce(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '0001-01-01')), arrow_cast(nvl(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '0001-01-01')), arrow_cast(ifnull(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE ms_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(ms) -62135596800000
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE ms_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200000
+253402250400123
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT ms_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(ms) -62135596800000
+Timestamp(ms) 946684800123
+Timestamp(ms) 253402214400000
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN us_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(µs)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE us_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(µs)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT us_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(µs)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE us_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', us_col)), arrow_cast(coalesce('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', us_col)), arrow_cast(nvl('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', us_col)), arrow_cast(ifnull('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '9999-12-31')), arrow_cast(coalesce(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '9999-12-31')), arrow_cast(nvl(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '9999-12-31')), arrow_cast(ifnull(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE us_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '0001-01-01')), arrow_cast(coalesce(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '0001-01-01')), arrow_cast(nvl(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '0001-01-01')), arrow_cast(ifnull(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE us_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(µs) -62135596800000000
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE us_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200000000
+253402250400123456
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT us_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(µs) -62135596800000000
+Timestamp(µs) 946684800123456
+Timestamp(µs) 253402214400000000
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ns_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ns_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ns_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ns_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(coalesce(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', ns_col)), arrow_cast(coalesce('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(nvl(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', ns_col)), arrow_cast(nvl('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(ifnull(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', ns_col)), arrow_cast(ifnull('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, us_col, '2001-01-01')), arrow_cast(coalesce(s_col, us_col, '2001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(CASE WHEN false THEN t ELSE '9999-12-31' END), arrow_cast(CASE WHEN false THEN t ELSE '9999-12-31' END, 'Int64') FROM p2_tz;
+----
+Timestamp(µs, "UTC") 253402214400000000
+
+query TI
+SELECT arrow_typeof(coalesce(CAST(NULL AS TIMESTAMP(6)), t, '0001-01-01')), arrow_cast(coalesce(CAST(NULL AS TIMESTAMP(6)), t, '0001-01-01'), 'Int64') FROM p2_tz;
+----
+Timestamp(µs, "UTC") 946684800000000
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN s_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(s)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE s_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(s)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT s_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(s)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE s_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', s_col)), arrow_cast(coalesce('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', s_col)), arrow_cast(nvl('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', s_col)), arrow_cast(ifnull('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '9999-12-31')), arrow_cast(coalesce(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '9999-12-31')), arrow_cast(nvl(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '9999-12-31')), arrow_cast(ifnull(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE s_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '0001-01-01')), arrow_cast(coalesce(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '0001-01-01')), arrow_cast(nvl(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '0001-01-01')), arrow_cast(ifnull(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE s_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(s) -62135596800
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE s_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200
+253402250400
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT s_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(s) -62135596800
+Timestamp(s) 946684800
+Timestamp(s) 253402214400
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ms_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ms)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ms_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ms)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ms_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ms)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ms_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', ms_col)), arrow_cast(coalesce('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', ms_col)), arrow_cast(nvl('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', ms_col)), arrow_cast(ifnull('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '9999-12-31')), arrow_cast(coalesce(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '9999-12-31')), arrow_cast(nvl(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '9999-12-31')), arrow_cast(ifnull(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE ms_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '0001-01-01')), arrow_cast(coalesce(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '0001-01-01')), arrow_cast(nvl(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '0001-01-01')), arrow_cast(ifnull(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE ms_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(ms) -62135596800000
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE ms_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200000
+253402250400123
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT ms_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(ms) -62135596800000
+Timestamp(ms) 946684800123
+Timestamp(ms) 253402214400000
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN us_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(µs)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE us_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(µs)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT us_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(µs)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE us_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', us_col)), arrow_cast(coalesce('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', us_col)), arrow_cast(nvl('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', us_col)), arrow_cast(ifnull('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '9999-12-31')), arrow_cast(coalesce(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '9999-12-31')), arrow_cast(nvl(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '9999-12-31')), arrow_cast(ifnull(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE us_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '0001-01-01')), arrow_cast(coalesce(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '0001-01-01')), arrow_cast(nvl(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '0001-01-01')), arrow_cast(ifnull(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE us_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(µs) -62135596800000000
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE us_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200000000
+253402250400123456
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT us_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(µs) -62135596800000000
+Timestamp(µs) 946684800123456
+Timestamp(µs) 253402214400000000
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ns_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ns_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ns_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ns_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(coalesce(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', ns_col)), arrow_cast(coalesce('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(nvl(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', ns_col)), arrow_cast(nvl('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(ifnull(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', ns_col)), arrow_cast(ifnull('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, us_col, '2001-01-01')), arrow_cast(coalesce(s_col, us_col, '2001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(CASE WHEN false THEN t ELSE '9999-12-31' END), arrow_cast(CASE WHEN false THEN t ELSE '9999-12-31' END, 'Int64') FROM p2_tz;
+----
+Timestamp(µs, "UTC") 253402214400000000
+
+query TI
+SELECT arrow_typeof(coalesce(CAST(NULL AS TIMESTAMP(6)), t, '0001-01-01')), arrow_cast(coalesce(CAST(NULL AS TIMESTAMP(6)), t, '0001-01-01'), 'Int64') FROM p2_tz;
+----
+Timestamp(µs, "UTC") 946684800000000
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN s_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(s)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE s_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(s)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT s_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(s)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE s_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', s_col)), arrow_cast(coalesce('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', s_col)), arrow_cast(nvl('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(s_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', s_col)), arrow_cast(ifnull('2001-01-01 00:00:00', s_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 978307200
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '9999-12-31')), arrow_cast(coalesce(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '9999-12-31')), arrow_cast(nvl(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '9999-12-31')), arrow_cast(ifnull(s_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE s_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, '0001-01-01')), arrow_cast(coalesce(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(nvl(s_col, '0001-01-01')), arrow_cast(nvl(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(ifnull(s_col, '0001-01-01')), arrow_cast(ifnull(s_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE s_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(s) -62135596800
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE s_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200
+253402250400
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT s_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(s) -62135596800
+Timestamp(s) 946684800
+Timestamp(s) 253402214400
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ms_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ms)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ms_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ms)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ms_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ms)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ms_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', ms_col)), arrow_cast(coalesce('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', ms_col)), arrow_cast(nvl('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(ms_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200987
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', ms_col)), arrow_cast(ifnull('2001-01-01 00:00:00', ms_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 978307200000
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '9999-12-31')), arrow_cast(coalesce(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '9999-12-31')), arrow_cast(nvl(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '9999-12-31')), arrow_cast(ifnull(ms_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE ms_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(coalesce(ms_col, '0001-01-01')), arrow_cast(coalesce(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(nvl(ms_col, '0001-01-01')), arrow_cast(nvl(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(ifnull(ms_col, '0001-01-01')), arrow_cast(ifnull(ms_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE ms_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(ms) -62135596800000
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE ms_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200000
+253402250400123
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT ms_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(ms) -62135596800000
+Timestamp(ms) 946684800123
+Timestamp(ms) 253402214400000
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN us_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(µs)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE us_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(µs)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT us_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(µs)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE us_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', us_col)), arrow_cast(coalesce('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', us_col)), arrow_cast(nvl('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(us_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200987654
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', us_col)), arrow_cast(ifnull('2001-01-01 00:00:00', us_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '9999-12-31')), arrow_cast(coalesce(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '9999-12-31')), arrow_cast(nvl(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '9999-12-31')), arrow_cast(ifnull(us_col, '9999-12-31'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '9999-12-31' ELSE us_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(coalesce(us_col, '0001-01-01')), arrow_cast(coalesce(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(nvl(us_col, '0001-01-01')), arrow_cast(nvl(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(ifnull(us_col, '0001-01-01')), arrow_cast(ifnull(us_col, '0001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 1 THEN '0001-01-01' ELSE us_col END AS x FROM p2_units WHERE id = 1) AS t;
+----
+Timestamp(µs) -62135596800000000
+
+query I
+SELECT arrow_cast(CASE WHEN id = 1 THEN '2001-01-01' ELSE us_col END, 'Int64') FROM p2_units ORDER BY id;
+----
+978307200000000
+253402250400123456
+
+query TI
+SELECT arrow_typeof(v), arrow_cast(v, 'Int64') FROM (SELECT us_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '9999-12-31' UNION ALL SELECT '0001-01-01') AS t ORDER BY 2;
+----
+Timestamp(µs) -62135596800000000
+Timestamp(µs) 946684800123456
+Timestamp(µs) 253402214400000000
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 1 THEN ns_col ELSE '2001-01-01 00:00:00' END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(CASE WHEN id = 2 THEN '2001-01-01 00:00:00' ELSE ns_col END) FROM p2_units WHERE id = 1;
+----
+Timestamp(ns)
+
+query T
+SELECT arrow_typeof(v) FROM (SELECT ns_col AS v FROM p2_units WHERE id = 1 UNION ALL SELECT '2001-01-01 00:00:00') AS t LIMIT 1;
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(x), arrow_cast(x, 'Int64') FROM (SELECT CASE WHEN id = 2 THEN '2001-01-01 00:00:00.987654321' ELSE ns_col END AS x FROM p2_units WHERE id = 2) AS t;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(coalesce(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(coalesce(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(coalesce('2001-01-01 00:00:00', ns_col)), arrow_cast(coalesce('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(nvl(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(nvl(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(nvl('2001-01-01 00:00:00', ns_col)), arrow_cast(nvl('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(ifnull(ns_col, '2001-01-01 00:00:00.987654321')), arrow_cast(ifnull(ns_col, '2001-01-01 00:00:00.987654321'), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200987654321
+
+query TI
+SELECT arrow_typeof(ifnull('2001-01-01 00:00:00', ns_col)), arrow_cast(ifnull('2001-01-01 00:00:00', ns_col), 'Int64') FROM p2_nulls;
+----
+Timestamp(ns) 978307200000000000
+
+query TI
+SELECT arrow_typeof(coalesce(s_col, us_col, '2001-01-01')), arrow_cast(coalesce(s_col, us_col, '2001-01-01'), 'Int64') FROM p2_nulls;
+----
+Timestamp(µs) 978307200000000
+
+query TI
+SELECT arrow_typeof(CASE WHEN false THEN t ELSE '9999-12-31' END), arrow_cast(CASE WHEN false THEN t ELSE '9999-12-31' END, 'Int64') FROM p2_tz;
+----
+Timestamp(µs, "UTC") 253402214400000000
+
+query TI
+SELECT arrow_typeof(coalesce(CAST(NULL AS TIMESTAMP(6)), t, '0001-01-01')), arrow_cast(coalesce(CAST(NULL AS TIMESTAMP(6)), t, '0001-01-01'), 'Int64') FROM p2_tz;
+----
+Timestamp(µs, "UTC") 946684800000000
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+DROP TABLE p2_nulls;
+
+statement ok
+DROP TABLE p2_tz;
+
+##########
+## B5: CASE x WHEN <TIMESTAMP literal> matches as the comparison x = <literal> does
+##
+## The unit of the column wins, and the literal has the precision of the setting first:
+## with ns a typed literal keeps its nanoseconds, so one finer than the column matches
+## nothing; with a coarser setting its digits below the setting's unit are dropped, so
+## it can match. With the default ns, a column with a sentinel date no longer has to be
+## cast to nanoseconds to be compared.
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TTT
+SELECT CASE s_col WHEN TIMESTAMP '2000-01-01 00:00:00' THEN 'match' ELSE 'no' END, CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.123' THEN 'match' ELSE 'no' END, CASE us_col WHEN TIMESTAMP '2000-01-01 00:00:00.123456' THEN 'match' ELSE 'no' END FROM p2_units WHERE id = 1;
+----
+match match match
+
+query TT
+SELECT CASE ns_col WHEN TIMESTAMP '2000-01-01 00:00:00.123456789' THEN 'match' ELSE 'no' END, CASE ns_col WHEN TIMESTAMP '2000-01-01 00:00:00.123456788' THEN 'match' ELSE 'no' END FROM p2_units WHERE id = 1;
+----
+match no
+
+query TTT
+SELECT CASE s_col WHEN TIMESTAMP '9999-12-31 10:00:00' THEN 'match' ELSE 'no' END, CASE ms_col WHEN TIMESTAMP '9999-12-31 10:00:00.123' THEN 'match' ELSE 'no' END, CASE us_col WHEN TIMESTAMP '9999-12-31 10:00:00.123456' THEN 'match' ELSE 'no' END FROM p2_units WHERE id = 2;
+----
+match match match
+
+query T
+SELECT CASE us_col WHEN TIMESTAMP '9999-12-31 10:00:00.123456' THEN 'sentinel' WHEN TIMESTAMP '2000-01-01 00:00:00.123456' THEN 'epoch-ish' ELSE 'no' END FROM p2_units ORDER BY id;
+----
+epoch-ish
+sentinel
+
+query T
+SELECT CASE ns_col WHEN TIMESTAMP '2000-01-01 00:00:00' THEN 'match' ELSE 'else' END FROM p2_units WHERE id = 2;
+----
+else
+
+query TT
+SELECT CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.1230005' THEN 'match' ELSE 'no' END, CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.1230005' THEN 'match' WHEN TIMESTAMP '2000-01-01 00:00:00.123' THEN 'second' ELSE 'no' END FROM p2_units WHERE id = 1;
+----
+no second
+
+query T
+SELECT CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.1230005' THEN 'match' ELSE 'else' END FROM p2_units WHERE id = 2;
+----
+else
+
+query B
+SELECT (CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.1230005' THEN true ELSE false END) = (ms_col = TIMESTAMP '2000-01-01 00:00:00.1230005') FROM p2_units WHERE id = 1;
+----
+true
+
+query BB
+SELECT (CASE us_col WHEN TIMESTAMP '9999-12-31 10:00:00.123456' THEN true ELSE false END) = (us_col = TIMESTAMP '9999-12-31 10:00:00.123456'), (CASE s_col WHEN TIMESTAMP '2000-01-01 00:00:00' THEN true ELSE false END) = (s_col = TIMESTAMP '2000-01-01 00:00:00') FROM p2_units WHERE id = 2;
+----
+true true
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TTT
+SELECT CASE s_col WHEN TIMESTAMP '2000-01-01 00:00:00' THEN 'match' ELSE 'no' END, CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.123' THEN 'match' ELSE 'no' END, CASE us_col WHEN TIMESTAMP '2000-01-01 00:00:00.123456' THEN 'match' ELSE 'no' END FROM p2_units WHERE id = 1;
+----
+match match match
+
+query TT
+SELECT CASE ns_col WHEN TIMESTAMP(9) '2000-01-01 00:00:00.123456789' THEN 'match' ELSE 'no' END, CASE ns_col WHEN TIMESTAMP(9) '2000-01-01 00:00:00.123456788' THEN 'match' ELSE 'no' END FROM p2_units WHERE id = 1;
+----
+match no
+
+query TTT
+SELECT CASE s_col WHEN TIMESTAMP '9999-12-31 10:00:00' THEN 'match' ELSE 'no' END, CASE ms_col WHEN TIMESTAMP '9999-12-31 10:00:00.123' THEN 'match' ELSE 'no' END, CASE us_col WHEN TIMESTAMP '9999-12-31 10:00:00.123456' THEN 'match' ELSE 'no' END FROM p2_units WHERE id = 2;
+----
+match match match
+
+query T
+SELECT CASE us_col WHEN TIMESTAMP '9999-12-31 10:00:00.123456' THEN 'sentinel' WHEN TIMESTAMP '2000-01-01 00:00:00.123456' THEN 'epoch-ish' ELSE 'no' END FROM p2_units ORDER BY id;
+----
+epoch-ish
+sentinel
+
+query T
+SELECT CASE ns_col WHEN TIMESTAMP '2000-01-01 00:00:00' THEN 'match' ELSE 'else' END FROM p2_units WHERE id = 2;
+----
+else
+
+query T
+SELECT CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.1230005' THEN 'match' ELSE 'no' END FROM p2_units WHERE id = 1;
+----
+match
+
+query B
+SELECT (CASE ms_col WHEN TIMESTAMP '2000-01-01 00:00:00.1230005' THEN true ELSE false END) = (ms_col = TIMESTAMP '2000-01-01 00:00:00.1230005') FROM p2_units WHERE id = 1;
+----
+true
+
+query BB
+SELECT (CASE us_col WHEN TIMESTAMP '9999-12-31 10:00:00.123456' THEN true ELSE false END) = (us_col = TIMESTAMP '9999-12-31 10:00:00.123456'), (CASE s_col WHEN TIMESTAMP '2000-01-01 00:00:00' THEN true ELSE false END) = (s_col = TIMESTAMP '2000-01-01 00:00:00') FROM p2_units WHERE id = 2;
+----
+true true
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+DROP TABLE p2_units;
+
+##########
+## B6, audited: date arithmetic. A date plus or minus an interval or a number stays a
+## date, so the sentinels are fine; a date with a time, and a timestamp minus a date,
+## are still nanoseconds, which is left as it is (see NOTES.md)
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TI
+SELECT arrow_typeof(DATE '9999-12-31' + INTERVAL '1 day'), arrow_cast(DATE '9999-12-31' + INTERVAL '1 day', 'Int32');
+----
+Date32 2932897
+
+query TI
+SELECT arrow_typeof(DATE '0001-01-01' - INTERVAL '1 day'), arrow_cast(DATE '0001-01-01' - INTERVAL '1 day', 'Int32');
+----
+Date32 -719163
+
+query TI
+SELECT arrow_typeof(DATE '9999-12-30' + 1), arrow_cast(DATE '9999-12-30' + 1, 'Int32');
+----
+Date32 2932896
+
+query I
+SELECT DATE '9999-12-31' - DATE '9999-12-30';
+----
+1
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TI
+SELECT arrow_typeof(DATE '9999-12-31' + INTERVAL '1 day'), arrow_cast(DATE '9999-12-31' + INTERVAL '1 day', 'Int32');
+----
+Date32 2932897
+
+query TI
+SELECT arrow_typeof(DATE '0001-01-01' - INTERVAL '1 day'), arrow_cast(DATE '0001-01-01' - INTERVAL '1 day', 'Int32');
+----
+Date32 -719163
+
+query TI
+SELECT arrow_typeof(DATE '9999-12-30' + 1), arrow_cast(DATE '9999-12-30' + 1, 'Int32');
+----
+Date32 2932896
+
+query I
+SELECT DATE '9999-12-31' - DATE '9999-12-30';
+----
+1
+
+query error Cannot coerce arithmetic expression Date32 \+ Duration
+SELECT DATE '9999-12-31' + arrow_cast(10, 'Duration(Microsecond)');
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# deferred: these still go through nanoseconds, in range or not
+query error Cannot cast Date32 value 2932896 to Timestamp\(ns\)
+SELECT DATE '9999-12-31' + TIME '10:00:00';
+
+query error Cannot cast Timestamp\(µs\) value 253402214400000000 to Timestamp\(ns\)
+SELECT TIMESTAMP '9999-12-31' - DATE '9999-12-30';
+
+query T
+SELECT arrow_typeof(TIMESTAMP '2000-01-01' - DATE '1999-12-31');
+----
+Duration(ns)
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+##########
+## C: a date inside a list, a struct or a dictionary, cast to a zoned timestamp, has the
+## instant of the same date on its own: the first instant after a gap, the earlier of
+## two. America/Havana skips midnight on 2024-03-10 and repeats it on 2024-11-03.
+## Literals are folded while planning, columns are executed; the setting does not matter.
+##########
+
+statement ok
+CREATE TABLE p2_havana AS SELECT * FROM (VALUES (1, DATE '2024-03-09'), (2, DATE '2024-03-10'), (3, DATE '2024-11-03'), (4, DATE '2024-11-04'), (5, CAST(NULL AS DATE))) AS t(id, d);
+
+statement ok
+CREATE TABLE p2_havana64 AS SELECT id, arrow_cast(d, 'Date64') AS d FROM p2_havana;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns: the columns
+query II
+SELECT id, arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') FROM p2_havana64 ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(array_element(arrow_cast(make_array(d), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(array_element(arrow_cast(make_array(d), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') FROM p2_havana64 ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(array_element(arrow_cast(arrow_cast(make_array(d), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(get_field(arrow_cast(named_struct('d', d), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(get_field(arrow_cast(named_struct('d', d), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64') FROM p2_havana64 ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(arrow_cast(arrow_cast(d, 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(arrow_cast(arrow_cast(d, 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(d, 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+# with ns: literals, folded
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-03-09', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-03-10', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-11-03', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-11-04', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-03-09'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-03-10'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-03'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-04'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-03-09'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-03-10'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-11-03'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-11-04'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-03-09'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-03-10'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-11-03'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-11-04'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-09', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-10', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-03', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-04', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-09', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-10', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-03', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-04', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-03-09', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-03-10', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-11-03', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-11-04', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1730696400
+
+query T
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-03', DATE '2024-03-10'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Utf8');
+----
+2024-11-03T00:00:00-04:00
+
+query T
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-03', DATE '2024-03-10'), 'List(Timestamp(Second, Some("America/Havana")))'), 2), 'Utf8');
+----
+2024-03-10T01:00:00-04:00
+
+query B
+SELECT bool_and(arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') = arrow_cast(array_element(arrow_cast(make_array(d), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') AND arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') = arrow_cast(get_field(arrow_cast(named_struct('d', d), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64') AND arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') = arrow_cast(arrow_cast(arrow_cast(d, 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64')) FROM p2_havana;
+----
+true
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us: the columns
+query II
+SELECT id, arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') FROM p2_havana64 ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(array_element(arrow_cast(make_array(d), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(array_element(arrow_cast(make_array(d), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') FROM p2_havana64 ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(array_element(arrow_cast(arrow_cast(make_array(d), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(get_field(arrow_cast(named_struct('d', d), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(get_field(arrow_cast(named_struct('d', d), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64') FROM p2_havana64 ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(arrow_cast(arrow_cast(d, 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(arrow_cast(arrow_cast(d, 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+query II
+SELECT id, arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(d, 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64') FROM p2_havana ORDER BY id;
+----
+1 1709960400
+2 1710046800
+3 1730606400
+4 1730696400
+5 NULL
+
+# with us: literals, folded
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-03-09', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-03-10', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-11-03', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(arrow_cast(DATE '2024-11-04', 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-03-09'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-03-10'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-03'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-04'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-03-09'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-03-10'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-11-03'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(array_element(arrow_cast(arrow_cast(make_array(DATE '2024-11-04'), 'LargeList(Date32)'), 'LargeList(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-03-09'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-03-10'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-11-03'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(get_field(arrow_cast(named_struct('d', DATE '2024-11-04'), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-09', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-10', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-03', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-04', 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-09', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-03-10', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-03', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(arrow_cast(arrow_cast(DATE '2024-11-04', 'Dictionary(Int8, Date32)'), 'Timestamp(Second, Some("America/Havana"))'), 'Int64');
+----
+1730696400
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-03-09', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1709960400
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-03-10', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1710046800
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-11-03', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1730606400
+
+query I
+SELECT arrow_cast(get_field(array_element(arrow_cast(make_array(named_struct('d', arrow_cast(DATE '2024-11-04', 'Dictionary(Int8, Date32)'))), 'List(Struct("d": Dictionary(Int8, Timestamp(Second, Some("America/Havana")))))'), 1), 'd'), 'Int64');
+----
+1730696400
+
+query T
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-03', DATE '2024-03-10'), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Utf8');
+----
+2024-11-03T00:00:00-04:00
+
+query T
+SELECT arrow_cast(array_element(arrow_cast(make_array(DATE '2024-11-03', DATE '2024-03-10'), 'List(Timestamp(Second, Some("America/Havana")))'), 2), 'Utf8');
+----
+2024-03-10T01:00:00-04:00
+
+query B
+SELECT bool_and(arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') = arrow_cast(array_element(arrow_cast(make_array(d), 'List(Timestamp(Second, Some("America/Havana")))'), 1), 'Int64') AND arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') = arrow_cast(get_field(arrow_cast(named_struct('d', d), 'Struct("d": Timestamp(Second, Some("America/Havana")))'), 'd'), 'Int64') AND arrow_cast(arrow_cast(d, 'Timestamp(Second, Some("America/Havana"))'), 'Int64') = arrow_cast(arrow_cast(arrow_cast(d, 'Dictionary(Int8, Date32)'), 'Dictionary(Int8, Timestamp(Second, Some("America/Havana")))'), 'Int64')) FROM p2_havana;
+----
+true
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+DROP TABLE p2_havana;
+
+statement ok
+DROP TABLE p2_havana64;
+
+
+##########
 ## Types in DDL
 ##########
 

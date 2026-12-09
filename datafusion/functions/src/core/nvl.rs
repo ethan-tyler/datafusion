@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use crate::core::coalesce::CoalesceFunc;
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, utils::take_function_args};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
@@ -78,6 +79,7 @@ fn uniform_coercion(arg_types: &[DataType]) -> Result<Vec<DataType>> {
             SUPPORTED_NVL_TYPES.to_vec(),
             Volatility::Immutable,
         ),
+        default_timestamp_unit: TimeUnit::Nanosecond,
     });
     let fields: Vec<FieldRef> = arg_types
         .iter()
@@ -97,10 +99,14 @@ impl Default for NVLFunc {
 
 impl NVLFunc {
     pub fn new() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// Coerces as [`CoalesceFunc::new_with_config`] does: a string next to a timestamp
+    /// follows `datafusion.execution.default_timestamp_unit`. `ifnull` is an alias.
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
         Self {
-            coalesce: CoalesceFunc {
-                signature: Signature::user_defined(Volatility::Immutable),
-            },
+            coalesce: CoalesceFunc::new_with_config(config),
             aliases: vec![String::from("ifnull")],
         }
     }
@@ -113,6 +119,14 @@ impl ScalarUDFImpl for NVLFunc {
 
     fn signature(&self) -> &Signature {
         &self.coalesce.signature
+    }
+
+    /// `None` when the setting is the one the function has, so that an unrelated `SET`
+    /// does not register it (or its alias `ifnull`) again over a function of the same
+    /// name that a user or crate replaced.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let updated = Self::new_with_config(config);
+        (updated != *self).then(|| updated.into())
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
@@ -172,6 +186,7 @@ impl ScalarUDFImpl for NVLFunc {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use arrow::datatypes::DataType;
 
     #[test]
@@ -190,6 +205,53 @@ mod tests {
             nvl.coerce_types(&[DataType::Int64, DataType::Int64])
                 .unwrap(),
             vec![DataType::Int64, DataType::Int64]
+        );
+    }
+
+    fn config_with_unit(unit: &str) -> ConfigOptions {
+        let mut config = ConfigOptions::default();
+        config
+            .set("datafusion.execution.default_timestamp_unit", unit)
+            .unwrap();
+        config
+    }
+
+    #[test]
+    fn coerces_a_string_next_to_a_timestamp_by_the_setting() {
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let types = [micros.clone(), DataType::Utf8];
+
+        // With `ns` it falls back to a string, as it always has
+        let nvl = NVLFunc::new();
+        assert_eq!(
+            nvl.coerce_types(&types).unwrap(),
+            vec![DataType::Utf8View; 2]
+        );
+        // With another unit the string is a timestamp of the unit of the other
+        // argument, like `coalesce`, and so is `ifnull`, which is an alias
+        for unit in ["s", "ms", "us"] {
+            let nvl = NVLFunc::new_with_config(&config_with_unit(unit));
+            assert_eq!(nvl.coerce_types(&types).unwrap(), vec![micros.clone(); 2]);
+            assert_eq!(
+                nvl.coerce_types(&[DataType::Utf8, micros.clone()]).unwrap(),
+                vec![micros.clone(); 2]
+            );
+            assert_eq!(nvl.aliases(), ["ifnull"]);
+            // what is not a timestamp is as it was
+            assert_eq!(
+                nvl.coerce_types(&[DataType::Int64, DataType::Int64])
+                    .unwrap(),
+                vec![DataType::Int64; 2]
+            );
+        }
+        // an unrelated setting leaves the function and its alias alone
+        let mut config = ConfigOptions::default();
+        config.execution.time_zone = Some("+05:30".parse().unwrap());
+        assert!(NVLFunc::new().with_updated_config(&config).is_none());
+        assert!(
+            NVLFunc::new()
+                .with_updated_config(&config_with_unit("us"))
+                .is_some()
         );
     }
 }

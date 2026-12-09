@@ -2,16 +2,16 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion_common::{Result, plan_datafusion_err, plan_err};
 
-use super::binary::{comparison_coercion, type_union_coercion};
+use super::binary::{comparison_coercion, type_union_coercion_with_session_unit};
 
 /// Fold `coerce_fn` over `types`, starting from `initial_type`.
 fn fold_coerce(
     initial_type: &DataType,
     types: &[DataType],
-    coerce_fn: fn(&DataType, &DataType) -> Option<DataType>,
+    coerce_fn: impl Fn(&DataType, &DataType) -> Option<DataType>,
 ) -> Option<DataType> {
     types
         .iter()
@@ -27,12 +27,27 @@ fn fold_coerce(
 pub fn coerce_union_type<'a>(
     fields: impl IntoIterator<Item = &'a Field>,
 ) -> Result<DataType> {
+    coerce_union_type_with_session_unit(fields, TimeUnit::Nanosecond)
+}
+
+/// [`coerce_union_type`] for a session whose
+/// `datafusion.execution.default_timestamp_unit` is `default_timestamp_unit`, see
+/// [`type_union_coercion_with_session_unit`].
+pub fn coerce_union_type_with_session_unit<'a>(
+    fields: impl IntoIterator<Item = &'a Field>,
+    default_timestamp_unit: TimeUnit,
+) -> Result<DataType> {
     let mut fields = fields.into_iter();
     let Some(first) = fields.next() else {
         return plan_err!("UNION requires at least one input field");
     };
     fields.try_fold(first.data_type().clone(), |data_type, field| {
-        type_union_coercion(&data_type, field.data_type()).ok_or_else(|| {
+        type_union_coercion_with_session_unit(
+            &data_type,
+            field.data_type(),
+            default_timestamp_unit,
+        )
+        .ok_or_else(|| {
             plan_datafusion_err!(
                 "Incompatible inputs for Union: Previous inputs were \
                  of type {}, but got incompatible type {} on column '{}'",
@@ -116,9 +131,26 @@ pub fn get_coerce_type_for_case_expression(
     then_types: &[DataType],
     else_type: Option<&DataType>,
 ) -> Option<DataType> {
+    get_coerce_type_for_case_expression_with_session_unit(
+        then_types,
+        else_type,
+        TimeUnit::Nanosecond,
+    )
+}
+
+/// [`get_coerce_type_for_case_expression`] for a session whose
+/// `datafusion.execution.default_timestamp_unit` is `default_timestamp_unit`, see
+/// [`type_union_coercion_with_session_unit`].
+pub fn get_coerce_type_for_case_expression_with_session_unit(
+    then_types: &[DataType],
+    else_type: Option<&DataType>,
+    default_timestamp_unit: TimeUnit,
+) -> Option<DataType> {
     let (initial_type, remaining) = match else_type {
         None => then_types.split_first()?,
         Some(data_type) => (data_type, then_types),
     };
-    fold_coerce(initial_type, remaining, type_union_coercion)
+    fold_coerce(initial_type, remaining, |lhs, rhs| {
+        type_union_coercion_with_session_unit(lhs, rhs, default_timestamp_unit)
+    })
 }

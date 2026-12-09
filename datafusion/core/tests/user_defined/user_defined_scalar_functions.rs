@@ -2351,6 +2351,14 @@ fn refresh_cases() -> Vec<RefreshCase> {
     let [unit, time_zone] = REFRESH_SETTINGS.map(|(variable, _)| variable);
     vec![
         RefreshCase {
+            canonical: "nvl",
+            alias: "ifnull",
+            custom_args: "'a', 'b'",
+            probe_args: "CAST(NULL AS TIMESTAMP(6)), '2001-01-01'",
+            before: Some("Utf8View"),
+            after: vec![(unit, Some("Timestamp(µs)"))],
+        },
+        RefreshCase {
             canonical: "date_trunc",
             alias: "datetrunc",
             custom_args: "'day', 'x'",

@@ -169,6 +169,17 @@ The setting also decides the unit of these functions, where the default is
 - `date_trunc`, `date_part`, `date_bin` and `to_char` read a string as a timestamp
   of the unit, and `date_trunc` and `date_bin` read a date or `NULL` that way too.
   `to_local_time(NULL)` is a `NULL` of the unit. A timestamp keeps its own unit.
+- With a unit other than `ns`, a string next to a timestamp in `CASE`, `UNION`,
+  `COALESCE`, `NVL` and `IFNULL` is read as a timestamp of the unit and time zone of
+  that timestamp, so `COALESCE(valid_to, '9999-12-31')` works with a `Timestamp(us)`
+  column, and digits of the string finer than that unit are dropped. With `ns` they
+  are as they always were: `CASE` and `UNION` read the string as `Timestamp(ns)`,
+  `COALESCE` is an error, and `NVL` and `IFNULL` return a string (`Utf8View`).
+- `CASE x WHEN TIMESTAMP '...'` matches as `x = TIMESTAMP '...'` does: the unit of the
+  column `x` wins, and the literal has the precision of the setting first.
+
+Date arithmetic with a time (`DATE '9999-12-31' + TIME '10:00:00'`) and a
+timestamp minus a date still go through nanoseconds, and fail outside 1677 to 2262.
 
 [`datafusion.execution.time_zone`]: ../configs.md
 [`datafusion.execution.default_timestamp_unit`]: ../configs.md

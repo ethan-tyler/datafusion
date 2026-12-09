@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::error::{_plan_err, Result};
+use crate::scalar::cast_array_with_options;
 use arrow::{
     array::{
         Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListArray,
@@ -278,7 +279,7 @@ pub fn cast_column(
                     cast_options,
                 )
             } else {
-                Ok(cast_with_options(source_col, target_type, cast_options)?)
+                cast_array_with_options(source_col.as_ref(), target_type, cast_options)
             }
         }
         (
@@ -302,7 +303,7 @@ pub fn cast_column(
             target_mode,
             cast_options,
         ),
-        _ => Ok(cast_with_options(source_col, target_type, cast_options)?),
+        _ => cast_array_with_options(source_col.as_ref(), target_type, cast_options),
     }
 }
 

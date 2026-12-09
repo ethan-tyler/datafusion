@@ -2449,6 +2449,238 @@ mod tests {
         }
         Ok(())
     }
+
+    /// The same dates inside a list, a struct and a dictionary, for a literal and for
+    /// a column: the instant is the one of the date on its own, and the bounds of the
+    /// cast are what `evaluate` gives.
+    #[test]
+    fn cast_nested_dates_to_zoned_timestamp_bounds_agree_with_evaluate() -> Result<()> {
+        use crate::expressions::{Column, Literal};
+        use arrow::array::{
+            Array, ArrayRef, AsArray, Date32Array, DictionaryArray, Int8Array, ListArray,
+            RecordBatch, StructArray,
+        };
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Field;
+        use datafusion_common::ScalarValue;
+        use datafusion_common::scalar::ScalarStructBuilder;
+
+        let tz: Arc<str> = Arc::from("America/Havana");
+        let ts = Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&tz)));
+        // 2024-03-09, 2024-03-10 (midnight skipped), 2024-11-03 (midnight twice) and
+        // 2024-11-04, in days and as the microseconds of the first instant of the day
+        let days = [19791_i32, 19792, 20030, 20031];
+        let instants = [
+            1_709_960_400_000_000_i64,
+            1_710_046_800_000_000,
+            1_730_606_400_000_000,
+            1_730_696_400_000_000,
+        ];
+        let item = |data_type: DataType| Arc::new(Field::new("item", data_type, true));
+        let struct_type = |d: DataType| Struct(vec![Field::new("d", d, true)].into());
+        let dictionary_type =
+            |value: DataType| Dictionary(Box::new(Int8), Box::new(value));
+
+        // The leaf timestamps of an array, as microseconds
+        let leaves = |array: ArrayRef| -> Vec<Option<i64>> {
+            let leaves = match array.data_type() {
+                List(_) => Arc::clone(array.as_list::<i32>().values()),
+                Struct(_) => Arc::clone(array.as_struct().column(0)),
+                _ => arrow::compute::cast(&array, &ts).unwrap(),
+            };
+            leaves
+                .as_primitive::<TimestampMicrosecondType>()
+                .iter()
+                .collect()
+        };
+
+        let dates: ArrayRef = Arc::new(Date32Array::from(days.to_vec()));
+        let columns: Vec<(DataType, DataType, ArrayRef)> = vec![
+            (
+                List(item(Date32)),
+                List(item(ts.clone())),
+                Arc::new(ListArray::try_new(
+                    item(Date32),
+                    OffsetBuffer::from_lengths([4]),
+                    Arc::clone(&dates),
+                    None,
+                )?),
+            ),
+            (
+                struct_type(Date32),
+                struct_type(ts.clone()),
+                Arc::new(StructArray::try_new(
+                    vec![Field::new("d", Date32, true)].into(),
+                    vec![Arc::clone(&dates)],
+                    None,
+                )?),
+            ),
+            (
+                dictionary_type(Date32),
+                dictionary_type(ts.clone()),
+                Arc::new(DictionaryArray::try_new(
+                    Int8Array::from(vec![0, 1, 2, 3]),
+                    Arc::clone(&dates),
+                )?),
+            ),
+        ];
+
+        for (from_type, to_type, array) in columns {
+            // A column, executed
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("c", from_type.clone(), true)]));
+            let batch = RecordBatch::try_new(schema, vec![Arc::clone(&array)])?;
+            let cast =
+                CastExpr::new(Arc::new(Column::new("c", 0)), to_type.clone(), None);
+            let ColumnarValue::Array(executed) = cast.evaluate(&batch)? else {
+                panic!("a column is evaluated to an array");
+            };
+            assert_eq!(executed.data_type(), &to_type);
+            assert_eq!(
+                leaves(executed),
+                instants.map(Some),
+                "column of {from_type}"
+            );
+
+            // Each date as a literal, folded: the instant is the one of the column,
+            // and its bounds are that instant, from the same code
+            for (row, instant) in instants.into_iter().enumerate() {
+                let literal = match &from_type {
+                    List(_) => ScalarValue::List(ScalarValue::new_list_nullable(
+                        &[ScalarValue::Date32(Some(days[row]))],
+                        &Date32,
+                    )),
+                    Struct(_) => ScalarStructBuilder::new()
+                        .with_scalar(
+                            Field::new("d", Date32, true),
+                            ScalarValue::Date32(Some(days[row])),
+                        )
+                        .build()?,
+                    _ => ScalarValue::Dictionary(
+                        Box::new(Int8),
+                        Box::new(ScalarValue::Date32(Some(days[row]))),
+                    ),
+                };
+                let cast = CastExpr::new(
+                    Arc::new(Literal::new(literal.clone())),
+                    to_type.clone(),
+                    None,
+                );
+                let empty = RecordBatch::new_empty(Arc::new(Schema::empty()));
+                let ColumnarValue::Scalar(evaluated) = cast.evaluate(&empty)? else {
+                    panic!("a literal is evaluated to a scalar");
+                };
+                assert_eq!(evaluated.data_type(), to_type);
+                assert_eq!(
+                    leaves(evaluated.to_array()?),
+                    vec![Some(instant)],
+                    "literal {literal:?}"
+                );
+
+                let bounds = cast.evaluate_bounds(&[&Interval::from(&literal)])?;
+                assert_eq!(bounds.lower(), &evaluated, "lower of {literal:?}");
+                assert_eq!(bounds.upper(), &evaluated, "upper of {literal:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A struct is cast by field name, so a target with the fields in another order
+    /// gives each date the zone of its own field. The bounds of the cast must map the
+    /// fields by name too, as `evaluate` does, alone and inside a list.
+    #[test]
+    fn cast_reordered_struct_of_dates_bounds_agree_with_evaluate() -> Result<()> {
+        use crate::expressions::{Column, Literal};
+        use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+        use arrow::datatypes::Field;
+        use datafusion_common::ScalarValue;
+        use datafusion_common::scalar::ScalarStructBuilder;
+
+        let havana: Arc<str> = Arc::from("America/Havana");
+        let utc: Arc<str> = Arc::from("UTC");
+        let micros =
+            |tz: &Arc<str>| Timestamp(TimeUnit::Microsecond, Some(Arc::clone(tz)));
+        // a: 2024-11-03 (midnight twice in Havana), b: 2024-03-09; in this order
+        let source = ScalarStructBuilder::new()
+            .with_scalar(
+                Field::new("a", Date32, true),
+                ScalarValue::Date32(Some(20030)),
+            )
+            .with_scalar(
+                Field::new("b", Date32, true),
+                ScalarValue::Date32(Some(19791)),
+            )
+            .build()?;
+        // the target has the fields in the other order, with another zone each
+        let fields = vec![
+            Field::new("b", micros(&havana), true),
+            Field::new("a", micros(&utc), true),
+        ];
+        let to_struct = Struct(fields.clone().into());
+        let item = Arc::new(Field::new("item", to_struct.clone(), true));
+        let list_source = ScalarValue::List(ScalarValue::new_list_nullable(
+            std::slice::from_ref(&source),
+            &source.data_type(),
+        ));
+        let to_list = List(Arc::clone(&item));
+
+        // `b` is 2024-03-09 at 00:00 -05:00 in Havana, `a` 2024-11-03 at 00:00 UTC
+        let b = 1_709_960_400_000_000_i64;
+        let a = 1_730_592_000_000_000_i64;
+        let leaves = |array: ArrayRef| -> (Option<i64>, Option<i64>) {
+            let array = match array.data_type() {
+                List(_) => Arc::clone(array.as_list::<i32>().values()),
+                _ => array,
+            };
+            let micros = |name: &str| {
+                let column = array.as_struct().column_by_name(name).unwrap();
+                column
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .iter()
+                    .next()
+                    .unwrap()
+            };
+            (micros("a"), micros("b"))
+        };
+
+        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        for (literal, to_type) in [(source, to_struct), (list_source, to_list)] {
+            let cast = CastExpr::new(
+                Arc::new(Literal::new(literal.clone())),
+                to_type.clone(),
+                None,
+            );
+            let ColumnarValue::Scalar(evaluated) = cast.evaluate(&batch)? else {
+                panic!("a literal is evaluated to a scalar");
+            };
+            assert_eq!(evaluated.data_type(), to_type);
+            assert_eq!(leaves(evaluated.to_array()?), (Some(a), Some(b)));
+
+            // A column, which is executed, gives the same
+            let column = literal.to_array()?;
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "c",
+                column.data_type().clone(),
+                true,
+            )]));
+            let batch = RecordBatch::try_new(schema, vec![column])?;
+            let cast_column =
+                CastExpr::new(Arc::new(Column::new("c", 0)), to_type.clone(), None);
+            let ColumnarValue::Array(executed) = cast_column.evaluate(&batch)? else {
+                panic!("a column is evaluated to an array");
+            };
+            assert_eq!(leaves(executed), (Some(a), Some(b)));
+
+            // The bounds of the cast of a singleton. An interval cannot order a list of
+            // structs, so there is no such interval for the list.
+            if matches!(to_type, Struct(_)) {
+                let bounds = cast.evaluate_bounds(&[&Interval::from(&literal)])?;
+                assert_eq!(bounds.lower(), &evaluated, "lower of {literal:?}");
+                assert_eq!(bounds.upper(), &evaluated, "upper of {literal:?}");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Tests for the `try_to_proto` / `try_from_proto` hooks.

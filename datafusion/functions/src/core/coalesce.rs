@@ -5,17 +5,18 @@
 use arrow::array::{BooleanArray, new_null_array};
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, is_not_null, is_null};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::{Result, exec_err, internal_err, plan_err};
-use datafusion_expr::binary::try_type_union_resolution;
+use datafusion_expr::binary::try_type_union_resolution_with_session_unit;
 use datafusion_expr::conditional_expressions::CaseBuilder;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
     ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs,
 };
-use datafusion_expr::{ScalarUDFImpl, Signature, Volatility};
+use datafusion_expr::{ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion_macros::user_doc;
 use itertools::Itertools;
 
@@ -39,6 +40,8 @@ use itertools::Itertools;
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CoalesceFunc {
     pub(super) signature: Signature,
+    /// `datafusion.execution.default_timestamp_unit`
+    pub(super) default_timestamp_unit: TimeUnit,
 }
 
 impl Default for CoalesceFunc {
@@ -49,8 +52,16 @@ impl Default for CoalesceFunc {
 
 impl CoalesceFunc {
     pub fn new() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// With `datafusion.execution.default_timestamp_unit` other than `ns`, a string next
+    /// to a timestamp is read as a timestamp of the same unit and time zone, not as
+    /// `Timestamp(ns)`, which cannot hold every date.
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
+            default_timestamp_unit: config.execution.default_timestamp_unit.into(),
         }
     }
 }
@@ -62,6 +73,14 @@ impl ScalarUDFImpl for CoalesceFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// `None` when the setting is the one the function has, so that an unrelated `SET`
+    /// does not register it again over a function of the same name that a user or crate
+    /// replaced.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let updated = Self::new_with_config(config);
+        (updated != *self).then(|| updated.into())
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
@@ -204,10 +223,89 @@ impl ScalarUDFImpl for CoalesceFunc {
             return exec_err!("coalesce must have at least one argument");
         }
 
-        try_type_union_resolution(arg_types)
+        try_type_union_resolution_with_session_unit(
+            arg_types,
+            self.default_timestamp_unit,
+        )
     }
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_unit(unit: &str) -> ConfigOptions {
+        let mut config = ConfigOptions::default();
+        config
+            .set("datafusion.execution.default_timestamp_unit", unit)
+            .unwrap();
+        config
+    }
+
+    fn micros_utc() -> DataType {
+        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+    }
+
+    #[test]
+    fn coerces_a_string_next_to_a_timestamp_by_the_setting() {
+        let types = [micros_utc(), DataType::Utf8];
+        let reversed = [DataType::Utf8View, DataType::Null, micros_utc()];
+
+        // With `ns`, the default, a string is not unified with a timestamp, as it
+        // never was
+        for func in [
+            CoalesceFunc::new(),
+            CoalesceFunc::new_with_config(&config_with_unit("ns")),
+        ] {
+            assert!(func.coerce_types(&types).is_err());
+            assert!(func.coerce_types(&reversed).is_err());
+        }
+        // With another unit it is a timestamp of the unit and time zone of the timestamp
+        for unit in ["s", "ms", "us"] {
+            let func = CoalesceFunc::new_with_config(&config_with_unit(unit));
+            assert_eq!(func.coerce_types(&types).unwrap(), vec![micros_utc(); 2]);
+            assert_eq!(func.coerce_types(&reversed).unwrap(), vec![micros_utc(); 3]);
+            // and what has no timestamp is as it was
+            assert_eq!(
+                func.coerce_types(&[DataType::Int32, DataType::Int64])
+                    .unwrap(),
+                vec![DataType::Int64; 2]
+            );
+        }
+    }
+
+    #[test]
+    fn with_updated_config_only_changes_the_function_for_another_unit() {
+        let default = CoalesceFunc::new();
+        // An unrelated setting leaves it, so it does not replace a function of the
+        // same name that was registered over it
+        let mut config = ConfigOptions::default();
+        config.execution.time_zone = Some("+05:30".parse().unwrap());
+        assert!(default.with_updated_config(&config).is_none());
+        let updated = default
+            .with_updated_config(&config_with_unit("us"))
+            .unwrap();
+        assert_eq!(
+            updated
+                .coerce_types(&[micros_utc(), DataType::Utf8])
+                .unwrap(),
+            vec![micros_utc(); 2]
+        );
+        assert!(
+            updated
+                .inner()
+                .with_updated_config(&config_with_unit("us"))
+                .is_none()
+        );
+        // and back
+        let back = updated
+            .inner()
+            .with_updated_config(&ConfigOptions::default())
+            .unwrap();
+        assert!(back.coerce_types(&[micros_utc(), DataType::Utf8]).is_err());
     }
 }

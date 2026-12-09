@@ -41,7 +41,8 @@ use datafusion_expr::type_coercion::functions::{
     UDFCoercionExt, fields_with_udf, value_fields_with_higher_order_udf_and_lambdas,
 };
 use datafusion_expr::type_coercion::other::{
-    coerce_union_type, get_coerce_type_for_case_expression,
+    coerce_union_type_with_session_unit,
+    get_coerce_type_for_case_expression_with_session_unit,
 };
 use datafusion_expr::type_coercion::{
     is_datetime, is_interval, is_signed_numeric, is_timestamp,
@@ -157,6 +158,7 @@ fn coerce_plan_and_subqueries(
                 &EMPTY_SCHEMA,
                 plan,
                 config.execution.time_zone.as_ref().map(|tz| tz.as_str()),
+                config.execution.default_timestamp_unit.into(),
             )
         },
     )
@@ -209,6 +211,7 @@ fn analyze_internal(
     external_schema: &DFSchema,
     plan: LogicalPlan,
     session_time_zone: Option<&str>,
+    default_timestamp_unit: TimeUnit,
 ) -> Result<Transformed<LogicalPlan>> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
@@ -242,8 +245,9 @@ fn analyze_internal(
         plan
     };
 
-    let mut expr_rewrite =
-        TypeCoercionRewriter::new(&schema).with_session_time_zone(session_time_zone);
+    let mut expr_rewrite = TypeCoercionRewriter::new(&schema)
+        .with_session_time_zone(session_time_zone)
+        .with_default_timestamp_unit(default_timestamp_unit);
 
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
@@ -282,6 +286,8 @@ fn analyze_internal(
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
     session_time_zone: Option<&'a str>,
+    /// `datafusion.execution.default_timestamp_unit`
+    default_timestamp_unit: TimeUnit,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -291,7 +297,19 @@ impl<'a> TypeCoercionRewriter<'a> {
         Self {
             schema,
             session_time_zone: None,
+            default_timestamp_unit: TimeUnit::Nanosecond,
         }
+    }
+
+    /// With `ns`, which is the default, a string next to a timestamp in `CASE` and
+    /// `UNION` is read as `Timestamp(ns)`; with another unit, as a timestamp of the unit
+    /// of the other side. See `type_union_coercion_with_session_unit`.
+    pub(crate) fn with_default_timestamp_unit(
+        mut self,
+        default_timestamp_unit: TimeUnit,
+    ) -> Self {
+        self.default_timestamp_unit = default_timestamp_unit;
+        self
     }
 
     pub(crate) fn with_session_time_zone(
@@ -310,7 +328,9 @@ impl<'a> TypeCoercionRewriter<'a> {
         match plan {
             LogicalPlan::Join(join) => self.coerce_join(join),
             LogicalPlan::AsOfJoin(join) => self.coerce_asof_join(join),
-            LogicalPlan::Union(union) => Self::coerce_union(union),
+            LogicalPlan::Union(union) => {
+                Self::coerce_union_with_session_unit(union, self.default_timestamp_unit)
+            }
             LogicalPlan::Limit(limit) => Self::coerce_limit(limit),
             LogicalPlan::Dml(dml) => self.coerce_dml(dml),
             _ => Ok(plan),
@@ -436,9 +456,19 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// Coerce the union’s inputs to a common schema compatible with all inputs.
     /// This occurs after wildcard expansion and the coercion of the input expressions.
     pub fn coerce_union(union_plan: Union) -> Result<LogicalPlan> {
+        Self::coerce_union_with_session_unit(union_plan, TimeUnit::Nanosecond)
+    }
+
+    /// [`Self::coerce_union`] for a session whose
+    /// `datafusion.execution.default_timestamp_unit` is `default_timestamp_unit`.
+    pub fn coerce_union_with_session_unit(
+        union_plan: Union,
+        default_timestamp_unit: TimeUnit,
+    ) -> Result<LogicalPlan> {
         let union_schema = Arc::new(coerce_union_schema_with_schema(
             &union_plan.inputs,
             &union_plan.schema,
+            default_timestamp_unit,
         )?);
         let new_inputs = union_plan
             .inputs
@@ -546,6 +576,54 @@ impl<'a> TypeCoercionRewriter<'a> {
             op,
             Box::new(right),
         )))
+    }
+
+    /// `CASE x WHEN a` matches when `x = a`, so a timestamp literal `a` is read
+    /// as it is in that comparison (see [`Self::coerce_binary_expr`]): in the
+    /// unit of the timestamp `x`, not in nanoseconds.
+    ///
+    /// The literal has the precision it has at this point: a `TIMESTAMP '...'` of the
+    /// default `ns` keeps its nanoseconds, a cast to another unit (what the setting
+    /// `datafusion.execution.default_timestamp_unit` gives it) has dropped the digits
+    /// below that unit. If a nanosecond literal has digits finer than the unit of `x`,
+    /// no value of `x` can equal it. The case is then a searched `CASE WHEN x = a ...`,
+    /// so that each comparison is rewritten as above, and the case matches exactly
+    /// when the direct comparison `x = a` does. `x` is evaluated once per `WHEN` then,
+    /// which is why a volatile `x` keeps the usual coercion.
+    fn retarget_case_whens(&self, case: Case) -> Result<Case> {
+        let Case {
+            expr: Some(operand),
+            when_then_expr,
+            else_expr,
+        } = case
+        else {
+            return Ok(case);
+        };
+        let operand_type = operand.get_type(self.schema)?;
+        let whens = when_then_expr
+            .into_iter()
+            .map(|(when, then)| (retarget_timestamp_literal(*when, &operand_type), then))
+            .collect::<Vec<_>>();
+
+        if operand.is_volatile() || !whens.iter().any(|(when, _)| when.is_finer()) {
+            let when_then_expr = whens
+                .into_iter()
+                .map(|(when, then)| (Box::new(when.into_expr()), then))
+                .collect();
+            return Ok(Case::new(Some(operand), when_then_expr, else_expr));
+        }
+        let when_then_expr = whens
+            .into_iter()
+            .map(|(when, then)| {
+                let comparison = self.coerce_binary_expr(
+                    *operand.clone(),
+                    Operator::Eq,
+                    when.into_expr(),
+                )?;
+                Ok((Box::new(comparison), then))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Case::new(None, when_then_expr, else_expr))
     }
 
     /// Coerces `column op S`, where `S` has digits finer than the unit of the
@@ -800,6 +878,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery),
                     self.session_time_zone,
+                    self.default_timestamp_unit,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
@@ -813,6 +892,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.default_timestamp_unit,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::Exists(Exists {
@@ -833,6 +913,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.default_timestamp_unit,
                 )?
                 .data;
                 let new_subquery = Subquery {
@@ -889,6 +970,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.default_timestamp_unit,
                 )?
                 .data;
                 let expr_type = expr.get_type(self.schema)?;
@@ -1127,8 +1209,13 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 }
             }
             Expr::Case(case) => {
-                let case =
-                    coerce_case_expression(case, self.schema, self.session_time_zone)?;
+                let case = self.retarget_case_whens(case)?;
+                let case = coerce_case_expression(
+                    case,
+                    self.schema,
+                    self.session_time_zone,
+                    self.default_timestamp_unit,
+                )?;
                 Ok(Transformed::yes(Expr::Case(case)))
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
@@ -1749,6 +1836,7 @@ fn coerce_case_expression(
     case: Case,
     schema: &DFSchema,
     session_time_zone: Option<&str>,
+    default_timestamp_unit: TimeUnit,
 ) -> Result<Case> {
     // Given expressions like:
     //
@@ -1825,24 +1913,26 @@ fn coerce_case_expression(
             })
         })
         .transpose()?;
-    let then_else_coerce_type =
-        get_coerce_type_for_case_expression(&then_types, else_type.as_ref()).ok_or_else(
-            || {
-                if let Some(else_type) = else_type {
-                    plan_datafusion_err!(
-                        "Failed to coerce then ({}) and else ({else_type}) \
+    let then_else_coerce_type = get_coerce_type_for_case_expression_with_session_unit(
+        &then_types,
+        else_type.as_ref(),
+        default_timestamp_unit,
+    )
+    .ok_or_else(|| {
+        if let Some(else_type) = else_type {
+            plan_datafusion_err!(
+                "Failed to coerce then ({}) and else ({else_type}) \
                          to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                } else {
-                    plan_datafusion_err!(
-                        "Failed to coerce then ({}) and else (None) \
+                then_types.iter().join(", ")
+            )
+        } else {
+            plan_datafusion_err!(
+                "Failed to coerce then ({}) and else (None) \
                          to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                }
-            },
-        )?;
+                then_types.iter().join(", ")
+            )
+        }
+    })?;
 
     // do cast if found common coercible types
     let case_expr = case
@@ -1923,11 +2013,12 @@ pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
     let Some(first) = inputs.first() else {
         return plan_err!("UNION requires at least one input");
     };
-    coerce_union_schema_with_schema(inputs, first.schema())
+    coerce_union_schema_with_schema(inputs, first.schema(), TimeUnit::Nanosecond)
 }
 fn coerce_union_schema_with_schema(
     inputs: &[Arc<LogicalPlan>],
     base_schema: &DFSchemaRef,
+    default_timestamp_unit: TimeUnit,
 ) -> Result<DFSchema> {
     for (i, plan) in inputs.iter().enumerate() {
         if plan.schema().fields().len() != base_schema.fields().len() {
@@ -1952,8 +2043,9 @@ fn coerce_union_schema_with_schema(
         .map(|(i, field)| {
             // The stored schema may already contain an inferred common type. Feeding
             // it back into coercion can change the result, notably for dictionaries.
-            let datatype = coerce_union_type(
+            let datatype = coerce_union_type_with_session_unit(
                 inputs.iter().map(|plan| plan.schema().field(i).as_ref()),
+                default_timestamp_unit,
             )?;
             let nullable = field.is_nullable()
                 || inputs
@@ -3428,7 +3520,7 @@ mod test {
             &then_else_common_type,
             &schema,
         );
-        let actual = coerce_case_expression(case, &schema, None)?;
+        let actual = coerce_case_expression(case, &schema, None, TimeUnit::Nanosecond)?;
         assert_eq!(expected, actual);
 
         // CASE string WHEN float/integer/string: comparison coercion
@@ -3451,7 +3543,7 @@ mod test {
             &then_else_common_type,
             &schema,
         );
-        let actual = coerce_case_expression(case, &schema, None)?;
+        let actual = coerce_case_expression(case, &schema, None, TimeUnit::Nanosecond)?;
         assert_eq!(expected, actual);
 
         let case = Case {
@@ -3463,7 +3555,8 @@ mod test {
             ],
             else_expr: Some(Box::new(col("string"))),
         };
-        let err = coerce_case_expression(case, &schema, None).unwrap_err();
+        let err = coerce_case_expression(case, &schema, None, TimeUnit::Nanosecond)
+            .unwrap_err();
         assert_snapshot!(
             err.strip_backtrace(),
             @"Error during planning: Failed to coerce case (Interval(MonthDayNano)) and when (Float32, Binary, Utf8) to common types in CASE WHEN expression"
@@ -3478,7 +3571,8 @@ mod test {
             ],
             else_expr: Some(Box::new(col("timestamp"))),
         };
-        let err = coerce_case_expression(case, &schema, None).unwrap_err();
+        let err = coerce_case_expression(case, &schema, None, TimeUnit::Nanosecond)
+            .unwrap_err();
         assert_snapshot!(
             err.strip_backtrace(),
             @"Error during planning: Failed to coerce then (Date32, Float32, Binary) and else (Timestamp(ns)) to common types in CASE WHEN expression"
@@ -3498,7 +3592,8 @@ mod test {
             let expected =
                 cast_helper(case.clone(), &$case_when_type, &$then_else_type, &$schema);
 
-            let actual = coerce_case_expression(case, &$schema, None)?;
+            let actual =
+                coerce_case_expression(case, &$schema, None, TimeUnit::Nanosecond)?;
             assert_eq!(expected, actual);
         };
     }
@@ -3937,6 +4032,148 @@ mod test {
         "#,
         )
     }
+    /// `CASE a WHEN <literal> ...` with `a` a timestamp column of `unit`, with
+    /// the literal as the planner writes `TIMESTAMP '...'`: a cast to nanoseconds.
+    fn simple_case_when_timestamp_literal(
+        unit: TimeUnit,
+        literal: &str,
+    ) -> Result<LogicalPlan> {
+        let when = cast(
+            lit(literal),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        );
+        let case = Expr::Case(Case::new(
+            Some(Box::new(col("a"))),
+            vec![(Box::new(when), Box::new(lit(1_i64)))],
+            Some(Box::new(lit(0_i64))),
+        ));
+        let empty = empty_with_type(DataType::Timestamp(unit, None));
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            vec![case],
+            empty,
+        )?))
+    }
+
+    #[test]
+    fn simple_case_when_timestamp_literal_takes_the_unit_of_the_column() -> Result<()> {
+        // A literal no finer than the column is cast to the unit of the column,
+        // which is not cast: the sentinel dates fit
+        let plan = simple_case_when_timestamp_literal(
+            TimeUnit::Microsecond,
+            "9999-12-31 00:00:00",
+        )?;
+        assert_analyzed_plan_eq!(
+            plan,
+            @r#"
+        Projection: CASE a WHEN CAST(Utf8("9999-12-31 00:00:00") AS Timestamp(µs)) THEN Int64(1) ELSE Int64(0) END
+          EmptyRelation: rows=0
+        "#
+        )
+    }
+
+    #[test]
+    fn simple_case_when_timestamp_literal_finer_than_the_column_never_matches()
+    -> Result<()> {
+        // No value of a column in microseconds is equal to a literal with
+        // nanoseconds, as for `a = <literal>`: the case is searched, and each
+        // comparison is rewritten
+        let plan = simple_case_when_timestamp_literal(
+            TimeUnit::Microsecond,
+            "2000-01-01 00:00:00.0000005",
+        )?;
+        assert_analyzed_plan_eq!(
+            plan,
+            @r#"
+        Projection: CASE WHEN a IS NULL AND Boolean(NULL) THEN Int64(1) ELSE Int64(0) END AS CASE a WHEN Utf8("2000-01-01 00:00:00.0000005") THEN Int64(1) ELSE Int64(0) END
+          EmptyRelation: rows=0
+        "#
+        )
+    }
+
+    #[test]
+    fn simple_case_when_timestamp_literal_with_nanoseconds_is_as_it_was() -> Result<()> {
+        // A column in nanoseconds is the case where nothing is retargeted
+        let plan = simple_case_when_timestamp_literal(
+            TimeUnit::Nanosecond,
+            "2000-01-01 00:00:00.0000005",
+        )?;
+        assert_analyzed_plan_eq!(
+            plan,
+            @r#"
+        Projection: CASE a WHEN CAST(Utf8("2000-01-01 00:00:00.0000005") AS Timestamp(ns)) THEN Int64(1) ELSE Int64(0) END
+          EmptyRelation: rows=0
+        "#
+        )
+    }
+
+    /// The analyzed type of the one column of `plan`, with the setting `unit`
+    /// (`datafusion.execution.default_timestamp_unit`)
+    fn analyzed_type(plan: LogicalPlan, unit: &str) -> Result<DataType> {
+        let mut options = ConfigOptions::default();
+        options.set("datafusion.execution.default_timestamp_unit", unit)?;
+        let plan = Analyzer::with_rules(vec![Arc::new(TypeCoercion::new())])
+            .execute_and_check(plan, &options, |_, _| {})?;
+        Ok(plan.schema().field(0).data_type().clone())
+    }
+
+    #[test]
+    fn case_string_next_to_timestamp_follows_the_default_timestamp_unit() -> Result<()> {
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        for (then, otherwise) in
+            [(col("a"), lit("9999-12-31")), (lit("9999-12-31"), col("a"))]
+        {
+            let case = Expr::Case(Case::new(
+                None,
+                vec![(Box::new(col("a").is_null()), Box::new(then))],
+                Some(Box::new(otherwise)),
+            ));
+            let plan = || -> Result<LogicalPlan> {
+                Ok(LogicalPlan::Projection(Projection::try_new(
+                    vec![case.clone()],
+                    empty_with_type(micros.clone()),
+                )?))
+            };
+            // With `ns`, the default, the string and the column are nanoseconds, as ever
+            assert_eq!(
+                analyzed_type(plan()?, "ns")?,
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+            );
+            // With another unit they are the timestamp of the column, whose unit and time
+            // zone the string takes
+            for unit in ["s", "ms", "us"] {
+                assert_eq!(analyzed_type(plan()?, unit)?, micros, "{unit}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn union_string_next_to_timestamp_follows_the_default_timestamp_unit() -> Result<()> {
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let union = || -> Result<LogicalPlan> {
+            let timestamps = LogicalPlan::Projection(Projection::try_new(
+                vec![col("a")],
+                empty_with_type(micros.clone()),
+            )?);
+            let strings = LogicalPlan::Projection(Projection::try_new(
+                vec![lit("9999-12-31").alias("a")],
+                empty_with_type(DataType::Int32),
+            )?);
+            Ok(LogicalPlan::Union(Union::try_new_with_loose_types(vec![
+                Arc::new(timestamps),
+                Arc::new(strings),
+            ])?))
+        };
+        assert_eq!(
+            analyzed_type(union()?, "ns")?,
+            DataType::Timestamp(TimeUnit::Nanosecond, None)
+        );
+        for unit in ["s", "ms", "us"] {
+            assert_eq!(analyzed_type(union()?, unit)?, micros, "{unit}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn retarget_timestamp_literal_keeps_the_unit_of_the_other_side() {
         use super::TimestampLiteral::{Exact, Finer, Other};

@@ -693,6 +693,19 @@ impl From<&DataType> for TypeCategory {
 ///
 /// Returns Option because we might want to continue on the code even if the data types are not coercible to the common type
 pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
+    type_union_resolution_with_session_unit(data_types, Nanosecond)
+}
+
+/// [`type_union_resolution`] for a session whose
+/// `datafusion.execution.default_timestamp_unit` is `default_timestamp_unit`.
+///
+/// With `ns`, which is the default, it is [`type_union_resolution`]. With another unit a
+/// string next to a timestamp is read as a timestamp of the same unit and time zone,
+/// see [`type_union_coercion_with_session_unit`].
+pub fn type_union_resolution_with_session_unit(
+    data_types: &[DataType],
+    default_timestamp_unit: TimeUnit,
+) -> Option<DataType> {
     if data_types.is_empty() {
         return None;
     }
@@ -745,7 +758,11 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
             // For example,
             //  i64 and decimal(7, 2) are expect to get coerced type decimal(22, 2)
             //  numeric string ('1') and numeric (2) are expect to get coerced type numeric (1, 2)
-            let t = type_union_resolution_coercion(data_type, candidate_t)?;
+            let t = type_union_resolution_coercion(
+                data_type,
+                candidate_t,
+                default_timestamp_unit,
+            )?;
             candidate_type = Some(t);
         } else {
             candidate_type = Some(data_type.clone());
@@ -760,6 +777,7 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
 fn type_union_resolution_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
+    default_timestamp_unit: TimeUnit,
 ) -> Option<DataType> {
     if lhs_type == rhs_type {
         return Some(lhs_type.clone());
@@ -770,10 +788,16 @@ fn type_union_resolution_coercion(
             DataType::Dictionary(lhs_index_type, lhs_value_type),
             DataType::Dictionary(rhs_index_type, rhs_value_type),
         ) => {
-            let new_index_type =
-                type_union_resolution_coercion(lhs_index_type, rhs_index_type);
-            let new_value_type =
-                type_union_resolution_coercion(lhs_value_type, rhs_value_type);
+            let new_index_type = type_union_resolution_coercion(
+                lhs_index_type,
+                rhs_index_type,
+                default_timestamp_unit,
+            );
+            let new_value_type = type_union_resolution_coercion(
+                lhs_value_type,
+                rhs_value_type,
+                default_timestamp_unit,
+            );
             if let (Some(new_index_type), Some(new_value_type)) =
                 (new_index_type, new_value_type)
             {
@@ -787,7 +811,11 @@ fn type_union_resolution_coercion(
         }
         (DataType::Dictionary(index_type, value_type), other_type)
         | (other_type, DataType::Dictionary(index_type, value_type)) => {
-            match type_union_resolution_coercion(value_type, other_type) {
+            match type_union_resolution_coercion(
+                value_type,
+                other_type,
+                default_timestamp_unit,
+            ) {
                 // Dict with View type is redundant, use value type instead
                 // TODO: Add binary view, list view with tests
                 Some(DataType::Utf8View) => Some(DataType::Utf8View),
@@ -802,10 +830,16 @@ fn type_union_resolution_coercion(
             DataType::RunEndEncoded(lhs_run, lhs_val),
             DataType::RunEndEncoded(rhs_run, rhs_val),
         ) => {
-            let new_run =
-                type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
-            let new_val =
-                type_union_resolution_coercion(lhs_val.data_type(), rhs_val.data_type())?;
+            let new_run = type_union_resolution_coercion(
+                lhs_run.data_type(),
+                rhs_run.data_type(),
+                default_timestamp_unit,
+            )?;
+            let new_val = type_union_resolution_coercion(
+                lhs_val.data_type(),
+                rhs_val.data_type(),
+                default_timestamp_unit,
+            )?;
             Some(DataType::RunEndEncoded(
                 Arc::new(lhs_run.as_ref().clone().with_data_type(new_run)),
                 Arc::new(lhs_val.as_ref().clone().with_data_type(new_val)),
@@ -813,7 +847,11 @@ fn type_union_resolution_coercion(
         }
         (DataType::RunEndEncoded(run, val), other)
         | (other, DataType::RunEndEncoded(run, val)) => {
-            let new_val = type_union_resolution_coercion(val.data_type(), other)?;
+            let new_val = type_union_resolution_coercion(
+                val.data_type(),
+                other,
+                default_timestamp_unit,
+            )?;
             Some(DataType::RunEndEncoded(
                 Arc::clone(run),
                 Arc::new(val.as_ref().clone().with_data_type(new_val)),
@@ -828,12 +866,14 @@ fn type_union_resolution_coercion(
             fn search_corresponding_coerced_type(
                 lhs_field: &FieldRef,
                 rhs: &Fields,
+                default_timestamp_unit: TimeUnit,
             ) -> Option<DataType> {
                 for rhs_field in rhs.iter() {
                     if lhs_field.name() == rhs_field.name() {
                         let t = type_union_resolution_coercion(
                             lhs_field.data_type(),
                             rhs_field.data_type(),
+                            default_timestamp_unit,
                         )?;
                         return Some(t);
                     }
@@ -844,7 +884,13 @@ fn type_union_resolution_coercion(
 
             let coerced_types = lhs
                 .iter()
-                .map(|lhs_field| search_corresponding_coerced_type(lhs_field, rhs))
+                .map(|lhs_field| {
+                    search_corresponding_coerced_type(
+                        lhs_field,
+                        rhs,
+                        default_timestamp_unit,
+                    )
+                })
                 .collect::<Option<Vec<_>>>()?;
 
             // preserve the field name and nullability
@@ -857,25 +903,52 @@ fn type_union_resolution_coercion(
                 .collect();
             Some(DataType::Struct(fields.into()))
         }
-        _ => binary_numeric_coercion(lhs_type, rhs_type)
-            .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
-            .or_else(|| map_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
-            .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
-            .or_else(|| string_coercion(lhs_type, rhs_type))
-            .or_else(|| null_coercion(lhs_type, rhs_type))
-            .or_else(|| string_numeric_coercion(lhs_type, rhs_type))
-            .or_else(|| binary_coercion(lhs_type, rhs_type)),
+        _ => {
+            let coerce = move |lhs: &DataType, rhs: &DataType| {
+                type_union_resolution_coercion(lhs, rhs, default_timestamp_unit)
+            };
+            binary_numeric_coercion(lhs_type, rhs_type)
+                .or_else(|| list_coercion(lhs_type, rhs_type, coerce))
+                .or_else(|| map_coercion(lhs_type, rhs_type, coerce))
+                .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
+                .or_else(|| string_coercion(lhs_type, rhs_type))
+                .or_else(|| null_coercion(lhs_type, rhs_type))
+                .or_else(|| string_numeric_coercion(lhs_type, rhs_type))
+                .or_else(|| {
+                    string_timestamp_unit_coercion(
+                        lhs_type,
+                        rhs_type,
+                        default_timestamp_unit,
+                    )
+                })
+                .or_else(|| binary_coercion(lhs_type, rhs_type))
+        }
     }
 }
 
 /// Handle type union resolution including struct type and others.
 pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType>> {
-    let struct_err = match try_type_union_resolution_with_struct(data_types) {
+    try_type_union_resolution_with_session_unit(data_types, Nanosecond)
+}
+
+/// [`try_type_union_resolution`] for a session whose
+/// `datafusion.execution.default_timestamp_unit` is `default_timestamp_unit`, see
+/// [`type_union_resolution_with_session_unit`].
+pub fn try_type_union_resolution_with_session_unit(
+    data_types: &[DataType],
+    default_timestamp_unit: TimeUnit,
+) -> Result<Vec<DataType>> {
+    let struct_err = match try_type_union_resolution_with_struct_and_session_unit(
+        data_types,
+        default_timestamp_unit,
+    ) {
         Ok(struct_types) => return Ok(struct_types),
         Err(e) => e,
     };
 
-    if let Some(new_type) = type_union_resolution(data_types) {
+    if let Some(new_type) =
+        type_union_resolution_with_session_unit(data_types, default_timestamp_unit)
+    {
         Ok(vec![new_type; data_types.len()])
     } else {
         exec_err!("Fail to find the coerced type, errors: {struct_err}")
@@ -886,6 +959,13 @@ pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType
 // Since field name is the key of the struct, so it shouldn't be updated to the common column name like "c0" or "c1"
 pub fn try_type_union_resolution_with_struct(
     data_types: &[DataType],
+) -> Result<Vec<DataType>> {
+    try_type_union_resolution_with_struct_and_session_unit(data_types, Nanosecond)
+}
+
+fn try_type_union_resolution_with_struct_and_session_unit(
+    data_types: &[DataType],
+    default_timestamp_unit: TimeUnit,
 ) -> Result<Vec<DataType>> {
     let mut keys_string: Option<String> = None;
     for data_type in data_types {
@@ -923,9 +1003,11 @@ pub fn try_type_union_resolution_with_struct(
                 .iter_mut()
                 .zip(fields.iter().map(|f| f.data_type()))
             {
-                if let Some(coerced_type) =
-                    type_union_resolution_coercion(lhs_type, rhs_type)
-                {
+                if let Some(coerced_type) = type_union_resolution_coercion(
+                    lhs_type,
+                    rhs_type,
+                    default_timestamp_unit,
+                ) {
                     *lhs_type = coerced_type;
                 } else {
                     return exec_err!(
@@ -969,21 +1051,44 @@ pub fn try_type_union_resolution_with_struct(
 /// [`comparison_coercion`], which prefers numeric types so that ordering and
 /// equality follow numeric semantics.
 pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    type_union_coercion_with_session_unit(lhs_type, rhs_type, Nanosecond)
+}
+
+/// [`type_union_coercion`] for a session whose
+/// `datafusion.execution.default_timestamp_unit` is `default_timestamp_unit`.
+///
+/// With `ns`, which is the default, it is [`type_union_coercion`]: a string next to a
+/// timestamp is read as `Timestamp(ns)`, whatever the unit of the timestamp. With
+/// another unit the string is read as a timestamp of the same unit and time zone, so
+/// the result is not turned into nanoseconds, which cannot hold every date. Digits of the
+/// string finer than that unit are dropped. That depends on the setting and not on the
+/// value, so a plan does not change with the data.
+pub fn type_union_coercion_with_session_unit(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    default_timestamp_unit: TimeUnit,
+) -> Option<DataType> {
     if lhs_type.equals_datatype(rhs_type) {
         return Some(lhs_type.clone());
     }
+    let coerce = move |lhs: &DataType, rhs: &DataType| {
+        type_union_coercion_with_session_unit(lhs, rhs, default_timestamp_unit)
+    };
     binary_numeric_coercion(lhs_type, rhs_type)
-        .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, type_union_coercion))
-        .or_else(|| ree_coercion(lhs_type, rhs_type, true, type_union_coercion))
+        .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, coerce))
+        .or_else(|| ree_coercion(lhs_type, rhs_type, true, coerce))
         .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
         .or_else(|| string_coercion(lhs_type, rhs_type))
-        .or_else(|| list_coercion(lhs_type, rhs_type, type_union_coercion))
+        .or_else(|| list_coercion(lhs_type, rhs_type, coerce))
         .or_else(|| null_coercion(lhs_type, rhs_type))
         .or_else(|| string_numeric_union_coercion(lhs_type, rhs_type))
+        .or_else(|| {
+            string_timestamp_unit_coercion(lhs_type, rhs_type, default_timestamp_unit)
+        })
         .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| binary_coercion(lhs_type, rhs_type))
-        .or_else(|| struct_coercion(lhs_type, rhs_type, type_union_coercion))
-        .or_else(|| map_coercion(lhs_type, rhs_type, type_union_coercion))
+        .or_else(|| struct_coercion(lhs_type, rhs_type, coerce))
+        .or_else(|| map_coercion(lhs_type, rhs_type, coerce))
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for comparison
@@ -1192,6 +1297,33 @@ fn string_temporal_coercion(
     }
 
     match_rule(lhs_type, rhs_type).or_else(|| match_rule(rhs_type, lhs_type))
+}
+
+/// A string next to a timestamp, where the type is that of a result
+/// ([`type_union_coercion_with_session_unit`]): a timestamp of the same unit and time
+/// zone, if the session's `datafusion.execution.default_timestamp_unit` is not `ns`.
+/// With `ns` it is `None`, and [`string_temporal_coercion`] reads the string as
+/// nanoseconds, as it always has.
+///
+/// Nanoseconds cannot hold dates before 1677 or after 2262, and would turn a microsecond
+/// column into a nanosecond one. Digits of the string finer than the unit are dropped.
+fn string_timestamp_unit_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    default_timestamp_unit: TimeUnit,
+) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+
+    if default_timestamp_unit == Nanosecond {
+        return None;
+    }
+    match (lhs_type, rhs_type) {
+        (Utf8 | LargeUtf8 | Utf8View, Timestamp(unit, tz))
+        | (Timestamp(unit, tz), Utf8 | LargeUtf8 | Utf8View) => {
+            Some(Timestamp(*unit, tz.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type where both are numeric
