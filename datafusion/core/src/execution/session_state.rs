@@ -1066,6 +1066,25 @@ impl SessionState {
         &self.inner.scalar_functions
     }
 
+    /// Replaces `old` by `new` in the registry of scalar functions: under each name, the
+    /// canonical one and every alias, that still holds `old` itself.
+    ///
+    /// A name that a user or another crate has registered another function under since
+    /// is left alone, which [`FunctionRegistry::register_udf`] would not do: it installs
+    /// the canonical name and all aliases of the function it is given.
+    pub(crate) fn replace_scalar_function(
+        &mut self,
+        old: &Arc<ScalarUDF>,
+        new: &Arc<ScalarUDF>,
+    ) {
+        let scalar_functions = &mut Arc::make_mut(&mut self.inner).scalar_functions;
+        for registered in scalar_functions.values_mut() {
+            if Arc::ptr_eq(registered.inner(), old.inner()) {
+                *registered = Arc::clone(new);
+            }
+        }
+    }
+
     /// Return reference to higher_order_functions
     pub fn higher_order_functions(&self) -> &HashMap<String, Arc<HigherOrderUDF>> {
         &self.inner.higher_order_functions

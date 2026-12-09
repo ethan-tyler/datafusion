@@ -604,3 +604,34 @@ pub(crate) fn parse_tz(tz: Option<&Arc<str>>) -> Result<Option<Tz>> {
     })
     .transpose()
 }
+
+/// Options with `datafusion.execution.default_timestamp_unit` set to `unit`
+/// (`s`, `ms`, `us` or `ns`).
+#[cfg(test)]
+pub(crate) fn config_with_unit(unit: &str) -> datafusion_common::config::ConfigOptions {
+    let mut config = datafusion_common::config::ConfigOptions::default();
+    config
+        .set("datafusion.execution.default_timestamp_unit", unit)
+        .unwrap();
+    config
+}
+
+/// The types `args` are coerced to by the signature of `udf`.
+#[cfg(test)]
+pub(crate) fn coerced_types(
+    args: &[DataType],
+    udf: &datafusion_expr::ScalarUDF,
+) -> Result<Vec<DataType>> {
+    let fields = args
+        .iter()
+        .map(|data_type| {
+            Arc::new(arrow::datatypes::Field::new("arg", data_type.clone(), true))
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        datafusion_expr::type_coercion::functions::fields_with_udf(&fields, udf)?
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect(),
+    )
+}

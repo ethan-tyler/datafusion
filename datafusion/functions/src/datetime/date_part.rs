@@ -31,6 +31,7 @@ use datafusion_common::types::{NativeType, logical_date};
 use num_traits::AsPrimitive;
 
 use crate::datetime::common::parse_tz;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     Result, ScalarValue,
     cast::{
@@ -49,7 +50,7 @@ use datafusion_common::{
 use datafusion_expr::preimage::PreimageResult;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
-    ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs,
+    ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TypeSignature, Volatility, interval_arithmetic,
 };
 use datafusion_expr_common::signature::{Coercion, TypeSignatureClass};
@@ -126,6 +127,13 @@ impl Default for DatePartFunc {
 
 impl DatePartFunc {
     pub fn new() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// A string is read as a timestamp of
+    /// `datafusion.execution.default_timestamp_unit`; a timestamp keeps its own unit.
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
+        let unit = config.execution.default_timestamp_unit.into();
         Self {
             signature: Signature::one_of(
                 vec![
@@ -135,7 +143,7 @@ impl DatePartFunc {
                             TypeSignatureClass::Timestamp,
                             // Not consistent with Postgres and DuckDB but to avoid regression we implicit cast string to timestamp
                             vec![TypeSignatureClass::Native(logical_string())],
-                            NativeType::Timestamp(Nanosecond, None),
+                            NativeType::Timestamp(unit, None),
                         ),
                     ]),
                     TypeSignature::Coercible(vec![
@@ -169,6 +177,14 @@ impl ScalarUDFImpl for DatePartFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// `None` when the setting is the one the function has, so that an unrelated
+    /// `SET` does not register it again over a function of the same name or alias
+    /// (`datetrunc`, `datepart`, `date_format`) that a user or crate replaced.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let updated = Self::new_with_config(config);
+        (updated != *self).then(|| updated.into())
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
@@ -986,5 +1002,49 @@ mod tests {
             assert_eq!(field.data_type(), &DataType::Int32);
             assert!(field.is_nullable());
         }
+    }
+
+    #[test]
+    fn date_part_default_unit_of_strings() {
+        use crate::datetime::common::coerced_types;
+        use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+        use datafusion_expr::ScalarUDF;
+
+        for (setting, unit) in [
+            ("s", Second),
+            ("ms", Millisecond),
+            ("us", Microsecond),
+            ("ns", Nanosecond),
+        ] {
+            let udf = ScalarUDF::from(DatePartFunc::new_with_config(
+                &crate::datetime::common::config_with_unit(setting),
+            ));
+            // A string is read as a timestamp of the unit of the setting
+            assert_eq!(
+                coerced_types(&[DataType::Utf8, DataType::Utf8], &udf).unwrap(),
+                vec![DataType::Utf8, DataType::Timestamp(unit, None)],
+                "{setting}"
+            );
+            // A date and a timestamp keep their type
+            for input in [
+                DataType::Date32,
+                DataType::Timestamp(Nanosecond, Some("UTC".into())),
+                DataType::Timestamp(Second, None),
+            ] {
+                assert_eq!(
+                    coerced_types(&[DataType::Utf8, input.clone()], &udf).unwrap(),
+                    vec![DataType::Utf8, input.clone()],
+                    "{input} with {setting}"
+                );
+            }
+        }
+        assert_eq!(
+            coerced_types(
+                &[DataType::Utf8, DataType::Utf8],
+                &ScalarUDF::from(DatePartFunc::new())
+            )
+            .unwrap(),
+            vec![DataType::Utf8, DataType::Timestamp(Nanosecond, None)]
+        );
     }
 }

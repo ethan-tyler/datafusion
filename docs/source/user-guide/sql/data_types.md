@@ -156,6 +156,20 @@ is not truncated and is compared exactly, so it is not equal. For an exact
 comparison with a coarse unit, use a bare string or a precision written out,
 such as `TIMESTAMP(9) '...'`.
 
+The setting also decides the unit of these functions, where the default is
+`Nanosecond`:
+
+- `now()` and `current_timestamp` return the query start time in the unit,
+  truncated to it.
+- `to_timestamp(x)` returns the unit, and reads a string or a number straight
+  into it, so `to_timestamp('9999-12-31')` works with `us`. Digits finer than the
+  unit are dropped toward zero, as `to_timestamp_micros` and the other suffixed
+  functions do. These functions, `to_timestamp_seconds`, `to_timestamp_millis`,
+  `to_timestamp_micros` and `to_timestamp_nanos`, never read the setting.
+- `date_trunc`, `date_part`, `date_bin` and `to_char` read a string as a timestamp
+  of the unit, and `date_trunc` and `date_bin` read a date or `NULL` that way too.
+  `to_local_time(NULL)` is a `NULL` of the unit. A timestamp keeps its own unit.
+
 [`datafusion.execution.time_zone`]: ../configs.md
 [`datafusion.execution.default_timestamp_unit`]: ../configs.md
 [issue #25166]: https://github.com/apache/datafusion/issues/25166

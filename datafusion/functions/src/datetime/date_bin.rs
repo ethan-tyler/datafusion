@@ -21,14 +21,15 @@ use arrow::datatypes::{
 use arrow::error::ArrowError;
 use arrow::temporal_conversions::NANOSECONDS_IN_DAY;
 use datafusion_common::cast::as_primitive_array;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, not_impl_err, plan_err,
 };
 use datafusion_expr::TypeSignature::Exact;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    TIMEZONE_WILDCARD, Volatility,
+    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TIMEZONE_WILDCARD, Volatility,
 };
 use datafusion_macros::user_doc;
 
@@ -117,6 +118,20 @@ impl Default for DateBinFunc {
 
 impl DateBinFunc {
     pub fn new() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// A string, a date or `NULL` is binned as a timestamp of
+    /// `datafusion.execution.default_timestamp_unit`; a timestamp keeps its own unit.
+    ///
+    /// Such an argument coerces to the first signature that takes it as a timestamp
+    /// without a time zone, which with nanoseconds is the first one. For another
+    /// unit, the signatures with that unit and no time zone are moved to the front
+    /// (in order); every other signature stays where it was. A timestamp with a time
+    /// zone matches a signature with the wildcard time zone of any unit, so those
+    /// are not moved: one of the unit would shorten a nanosecond value to it.
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
+        let default_unit: TimeUnit = config.execution.default_timestamp_unit.into();
         let base_sig = |array_type: TimeUnit| {
             let mut v = vec![
                 Exact(vec![
@@ -195,11 +210,20 @@ impl DateBinFunc {
             v
         };
 
-        let full_sig = [Nanosecond, Microsecond, Millisecond, Second]
+        let mut full_sig = [Nanosecond, Microsecond, Millisecond, Second]
             .into_iter()
             .map(base_sig)
             .collect::<Vec<_>>()
             .concat();
+        if default_unit != Nanosecond {
+            // `false` sorts first, and the sort is stable
+            full_sig.sort_by_key(|signature| {
+                !matches!(
+                    signature,
+                    Exact(types) if types.get(1) == Some(&Timestamp(default_unit, None))
+                )
+            });
+        }
 
         Self {
             signature: Signature::one_of(full_sig, Volatility::Immutable),
@@ -214,6 +238,14 @@ impl ScalarUDFImpl for DateBinFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// `None` when the setting is the one the function has, so that an unrelated
+    /// `SET` does not register it again over a function of the same name or alias
+    /// (`datetrunc`, `datepart`, `date_format`) that a user or crate replaced.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let updated = Self::new_with_config(config);
+        (updated != *self).then(|| updated.into())
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
@@ -2091,5 +2123,137 @@ mod tests {
             DataType::Time64(TimeUnit::Nanosecond),
             time64_msg,
         );
+    }
+
+    #[test]
+    fn date_bin_default_unit_of_strings_dates_and_null() {
+        use crate::datetime::common::coerced_types;
+        use arrow::datatypes::DataType::{Time64, Timestamp};
+        use arrow::datatypes::IntervalUnit::MonthDayNano;
+        use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+        use datafusion_expr::ScalarUDF;
+
+        let stride = DataType::Interval(MonthDayNano);
+        let coerce = |setting: &str, args: &[DataType]| {
+            let udf = ScalarUDF::from(DateBinFunc::new_with_config(
+                &crate::datetime::common::config_with_unit(setting),
+            ));
+            coerced_types(args, &udf).unwrap()
+        };
+
+        for (setting, unit) in [
+            ("s", Second),
+            ("ms", Millisecond),
+            ("us", Microsecond),
+            ("ns", Nanosecond),
+        ] {
+            let timestamp = Timestamp(unit, None);
+            // A string, a date and NULL are read in the unit of the setting,
+            // with and without an origin
+            for source in [DataType::Utf8, DataType::Date32, DataType::Null] {
+                assert_eq!(
+                    coerce(setting, &[stride.clone(), source.clone()]),
+                    vec![stride.clone(), timestamp.clone()],
+                    "{source} with {setting}"
+                );
+                assert_eq!(
+                    coerce(
+                        setting,
+                        &[stride.clone(), source.clone(), Timestamp(Nanosecond, None)]
+                    ),
+                    vec![
+                        stride.clone(),
+                        timestamp.clone(),
+                        Timestamp(Nanosecond, None)
+                    ],
+                    "{source} with an origin and {setting}"
+                );
+            }
+
+            // A timestamp without a time zone keeps its own unit, and is never
+            // shortened to the unit of the setting
+            for source in [Timestamp(Nanosecond, None), Timestamp(Second, None)] {
+                assert_eq!(
+                    coerce(setting, &[stride.clone(), source.clone()]),
+                    vec![stride.clone(), source.clone()],
+                    "{source} with {setting}"
+                );
+            }
+            // A timestamp with a time zone is coerced as it is with nanoseconds,
+            // the setting does not change it
+            for source in [
+                Timestamp(Nanosecond, Some("UTC".into())),
+                Timestamp(Microsecond, Some("+05:30".into())),
+            ] {
+                assert_eq!(
+                    coerce(setting, &[stride.clone(), source.clone()]),
+                    coerce("ns", &[stride.clone(), source.clone()]),
+                    "{source} with {setting}"
+                );
+            }
+        }
+
+        // With a typed origin of the unit of the setting (what `TIMESTAMP '...'` is),
+        // the source stays in that unit, the origin being in nanoseconds
+        assert_eq!(
+            coerce(
+                "us",
+                &[
+                    stride.clone(),
+                    Timestamp(Microsecond, None),
+                    Timestamp(Microsecond, None)
+                ]
+            ),
+            vec![
+                stride.clone(),
+                Timestamp(Microsecond, None),
+                Timestamp(Nanosecond, None)
+            ]
+        );
+        // As it always has with nanoseconds
+        assert_eq!(
+            coerce(
+                "ns",
+                &[
+                    stride.clone(),
+                    Timestamp(Microsecond, None),
+                    Timestamp(Microsecond, None)
+                ]
+            ),
+            vec![
+                stride.clone(),
+                Timestamp(Nanosecond, None),
+                Timestamp(Nanosecond, None)
+            ]
+        );
+        // Times are not affected
+        assert_eq!(
+            coerce("us", &[stride.clone(), Time64(Microsecond)]),
+            vec![stride.clone(), Time64(Microsecond)]
+        );
+    }
+
+    #[test]
+    fn date_bin_signatures_with_nanoseconds_are_the_default_ones() {
+        use datafusion_expr::{ScalarUDFImpl, Signature};
+        let default = DateBinFunc::new();
+        let ns = DateBinFunc::new_with_config(
+            &crate::datetime::common::config_with_unit("ns"),
+        );
+        assert_eq!(default.signature(), ns.signature());
+        let us = DateBinFunc::new_with_config(
+            &crate::datetime::common::config_with_unit("us"),
+        );
+        // The same signatures in another order
+        let sorted = |signature: &Signature| {
+            let mut signatures = format!("{:?}", signature.type_signature)
+                .split("Exact")
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            signatures.sort();
+            signatures
+        };
+        assert_eq!(sorted(default.signature()), sorted(us.signature()));
+        assert_ne!(default.signature(), us.signature());
     }
 }

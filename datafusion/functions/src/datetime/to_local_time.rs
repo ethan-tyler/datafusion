@@ -9,19 +9,20 @@ use arrow::array::{ArrayRef, PrimitiveArray};
 use arrow::datatypes::DataType::Timestamp;
 use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
 use arrow::datatypes::{
-    ArrowTimestampType, DataType, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType,
+    ArrowTimestampType, DataType, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use chrono::{DateTime, MappedLocalTime, Offset, TimeDelta, TimeZone, Utc};
 
 use datafusion_common::cast::as_primitive_array;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err,
     internal_err, utils::take_function_args,
 };
 use datafusion_expr::{
-    Coercion, ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    TypeSignatureClass, Volatility,
+    Coercion, ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignatureClass, Volatility,
 };
 use datafusion_macros::user_doc;
 
@@ -90,6 +91,9 @@ FROM (
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToLocalTimeFunc {
     signature: Signature,
+    /// The unit of the result for a `NULL` of no type:
+    /// `datafusion.execution.default_timestamp_unit`
+    unit: TimeUnit,
 }
 
 impl Default for ToLocalTimeFunc {
@@ -100,11 +104,18 @@ impl Default for ToLocalTimeFunc {
 
 impl ToLocalTimeFunc {
     pub fn new() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// A `NULL` of no type gives a `NULL` timestamp of
+    /// `datafusion.execution.default_timestamp_unit`; a timestamp keeps its own unit.
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
         Self {
             signature: Signature::coercible(
                 vec![Coercion::new_exact(TypeSignatureClass::Timestamp)],
                 Volatility::Immutable,
             ),
+            unit: config.execution.default_timestamp_unit.into(),
         }
     }
 }
@@ -118,9 +129,17 @@ impl ScalarUDFImpl for ToLocalTimeFunc {
         &self.signature
     }
 
+    /// `None` when the setting is the one the function has, so that an unrelated
+    /// `SET` does not register it again over a function of the same name or alias
+    /// (`datetrunc`, `datepart`, `date_format`) that a user or crate replaced.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let updated = Self::new_with_config(config);
+        (updated != *self).then(|| updated.into())
+    }
+
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         match &arg_types[0] {
-            DataType::Null => Ok(Timestamp(Nanosecond, None)),
+            DataType::Null => Ok(Timestamp(self.unit, None)),
             Timestamp(timeunit, _) => Ok(Timestamp(*timeunit, None)),
             dt => internal_err!(
                 "The to_local_time function can only accept timestamp as the arg, got {dt}"
@@ -130,6 +149,11 @@ impl ScalarUDFImpl for ToLocalTimeFunc {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let [time_value] = take_function_args(self.name(), &args.args)?;
+        if time_value.data_type() == DataType::Null {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(
+                &Timestamp(self.unit, None),
+            )?));
+        }
         to_local_time(time_value)
     }
 
@@ -156,11 +180,6 @@ pub(crate) fn to_local_time(time_value: &ColumnarValue) -> Result<ColumnarValue>
         Timestamp(_, None) => {
             // if no timezone specified, just return the input
             return Ok(time_value.clone());
-        }
-        DataType::Null => {
-            return Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                None, None,
-            )));
         }
         dt => {
             return internal_err!(
@@ -586,5 +605,45 @@ mod tests {
                 panic!("unexpected column type");
             }
         }
+    }
+
+    #[test]
+    fn to_local_time_of_null_is_in_the_default_timestamp_unit() {
+        use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+        use datafusion_expr::ScalarUDFImpl;
+        for (setting, unit) in [
+            ("s", Second),
+            ("ms", Millisecond),
+            ("us", Microsecond),
+            ("ns", Nanosecond),
+        ] {
+            let func = ToLocalTimeFunc::new_with_config(
+                &crate::datetime::common::config_with_unit(setting),
+            );
+            let data_type = func.return_type(&[DataType::Null]).unwrap();
+            assert_eq!(data_type, DataType::Timestamp(unit, None), "{setting}");
+            let result = func
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![ColumnarValue::Scalar(ScalarValue::Null)],
+                    arg_fields: vec![Field::new("n", DataType::Null, true).into()],
+                    number_rows: 1,
+                    return_field: Field::new("f", data_type.clone(), true).into(),
+                    config_options: Arc::new(ConfigOptions::default()),
+                })
+                .unwrap();
+            let ColumnarValue::Scalar(result) = result else {
+                panic!("expected a scalar");
+            };
+            assert_eq!(result, ScalarValue::try_new_null(&data_type).unwrap());
+        }
+        // A timestamp keeps its own unit whatever the setting
+        let func = ToLocalTimeFunc::new_with_config(
+            &crate::datetime::common::config_with_unit("s"),
+        );
+        assert_eq!(
+            func.return_type(&[DataType::Timestamp(Nanosecond, Some("UTC".into()))])
+                .unwrap(),
+            DataType::Timestamp(Nanosecond, None)
+        );
     }
 }

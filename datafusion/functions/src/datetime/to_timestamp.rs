@@ -7,14 +7,15 @@ use std::sync::Arc;
 use crate::datetime::common::*;
 use arrow::array::timezone::Tz;
 use arrow::array::{
-    Array, Decimal128Array, Float16Array, Float32Array, Float64Array,
-    TimestampNanosecondArray,
+    Array, ArrayRef, Decimal128Array, Float16Array, Float32Array, Float64Array,
+    Int64Array,
 };
 use arrow::datatypes::DataType::*;
 use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
 use arrow::datatypes::{
-    ArrowTimestampType, DECIMAL128_MAX_PRECISION, DataType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+    ArrowTimestampType, DECIMAL128_MAX_PRECISION, DataType, Int64Type, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarType, ScalarValue, exec_datafusion_err, exec_err};
@@ -35,7 +36,9 @@ Strings that parse without a time zone are treated as if they are in the
 session time zone, or UTC if no session time zone is set.
 Integers, unsigned integers, and doubles are interpreted as seconds since the unix epoch (`1970-01-01T00:00:00Z`).
 
-Note: `to_timestamp` returns `Timestamp(ns, TimeZone)` where the time zone is the session time zone. The supported range
+Note: `to_timestamp` returns `Timestamp(ns, TimeZone)` where the time zone is the session time zone, and the unit
+is nanoseconds unless `datafusion.execution.default_timestamp_unit` sets another one (`s`, `ms` or `us`), in which
+case the result is in that unit and digits finer than it are truncated. With nanoseconds, the supported range
 for integer input is between`-9223372037` and `9223372036`. Supported range for string input is between
 `1677-09-21T00:12:44.0` and `2262-04-11T23:47:16.0`. Please use `to_timestamp_seconds`
 for the input outside of supported bounds.
@@ -79,6 +82,8 @@ only supported at the end of the string preceded by a space.
 pub struct ToTimestampFunc {
     signature: Signature,
     timezone: Option<Arc<str>>,
+    /// `datafusion.execution.default_timestamp_unit`
+    unit: TimeUnit,
 }
 
 #[user_doc(
@@ -319,72 +324,166 @@ macro_rules! impl_to_timestamp_constructors {
     };
 }
 
-impl_to_timestamp_constructors!(ToTimestampFunc);
 impl_to_timestamp_constructors!(ToTimestampSecondsFunc);
 impl_to_timestamp_constructors!(ToTimestampMillisFunc);
 impl_to_timestamp_constructors!(ToTimestampMicrosFunc);
 impl_to_timestamp_constructors!(ToTimestampNanosFunc);
 
-fn decimal_to_nanoseconds(value: i128, scale: i8) -> Result<i64> {
-    let nanos_exponent = 9_i16 - scale as i16;
-    let power = 10_i128
-        .checked_pow(nanos_exponent.unsigned_abs() as u32)
-        .ok_or_else(|| {
-            exec_datafusion_err!(
-                "Decimal value {value} with scale {scale} overflows timestamp nanoseconds"
-            )
-        })?;
+impl Default for ToTimestampFunc {
+    fn default() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+}
 
-    let timestamp_nanos = if nanos_exponent >= 0 {
-        value.checked_mul(power).ok_or_else(|| {
-            exec_datafusion_err!(
-                "Decimal value {value} with scale {scale} overflows timestamp nanoseconds"
-            )
-        })?
+impl ToTimestampFunc {
+    #[deprecated(since = "52.0.0", note = "use `new_with_config` instead")]
+    /// Deprecated constructor retained for backwards compatibility.
+    ///
+    /// Prefer `new_with_config` which allows specifying the
+    /// timezone and unit via [`ConfigOptions`]. This helper mirrors the
+    /// defaults of `ConfigOptions::default()`.
+    pub fn new() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// The time zone is `datafusion.execution.time_zone` and the unit of the
+    /// result `datafusion.execution.default_timestamp_unit`.
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+            timezone: config
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|tz| Arc::from(tz.as_str())),
+            unit: config.execution.default_timestamp_unit.into(),
+        }
+    }
+}
+
+/// The number of `unit`s in a second.
+fn units_per_second(unit: TimeUnit) -> i64 {
+    match unit {
+        Second => 1,
+        Millisecond => 1_000,
+        Microsecond => 1_000_000,
+        Nanosecond => 1_000_000_000,
+    }
+}
+
+/// Reinterprets an `Int64` of `unit`s since the epoch as a timestamp.
+fn int64_to_timestamp(
+    value: &ColumnarValue,
+    unit: TimeUnit,
+    tz: Option<Arc<str>>,
+) -> Result<ColumnarValue> {
+    value.cast_to(&Timestamp(unit, tz), None)
+}
+
+/// Seconds, with a fraction, to a timestamp in `unit`. A fraction finer than the
+/// unit is truncated toward zero, and a value out of range saturates, as the
+/// nanosecond conversion did.
+fn float_to_timestamp(
+    arg: &ColumnarValue,
+    unit: TimeUnit,
+    tz: Option<Arc<str>>,
+) -> Result<ColumnarValue> {
+    let factor = units_per_second(unit) as f64;
+    let units = match arg {
+        ColumnarValue::Scalar(ScalarValue::Float16(v)) => ColumnarValue::Scalar(
+            ScalarValue::Int64(v.map(|v| (v.to_f64() * factor) as i64)),
+        ),
+        ColumnarValue::Scalar(ScalarValue::Float32(v)) => ColumnarValue::Scalar(
+            ScalarValue::Int64(v.map(|v| (v as f64 * factor) as i64)),
+        ),
+        ColumnarValue::Scalar(ScalarValue::Float64(v)) => {
+            ColumnarValue::Scalar(ScalarValue::Int64(v.map(|v| (v * factor) as i64)))
+        }
+        ColumnarValue::Array(arr) => {
+            let units: Int64Array = match arr.data_type() {
+                Float16 => downcast_arg!(arr, Float16Array)
+                    .unary::<_, Int64Type>(|x| (x.to_f64() * factor) as i64),
+                Float32 => downcast_arg!(arr, Float32Array)
+                    .unary::<_, Int64Type>(|x| (x as f64 * factor) as i64),
+                Float64 => downcast_arg!(arr, Float64Array)
+                    .unary::<_, Int64Type>(|x| (x * factor) as i64),
+                other => return exec_err!("Invalid {other} value for to_timestamp"),
+            };
+            ColumnarValue::Array(Arc::new(units) as ArrayRef)
+        }
+        _ => {
+            return exec_err!("Invalid {} value for to_timestamp", arg.data_type());
+        }
+    };
+    int64_to_timestamp(&units, unit, tz)
+}
+
+fn unit_name(unit: TimeUnit) -> &'static str {
+    match unit {
+        Second => "seconds",
+        Millisecond => "milliseconds",
+        Microsecond => "microseconds",
+        Nanosecond => "nanoseconds",
+    }
+}
+
+/// Converts a decimal of seconds to `unit`s, truncating toward zero.
+fn decimal_to_timestamp_units(value: i128, scale: i8, unit: TimeUnit) -> Result<i64> {
+    let digits = units_per_second(unit).ilog10() as i16;
+    let exponent = digits - scale as i16;
+    let overflow = || {
+        exec_datafusion_err!(
+            "Decimal value {value} with scale {scale} overflows timestamp {}",
+            unit_name(unit)
+        )
+    };
+    let power = 10_i128
+        .checked_pow(exponent.unsigned_abs() as u32)
+        .ok_or_else(overflow)?;
+
+    let units = if exponent >= 0 {
+        value.checked_mul(power).ok_or_else(overflow)?
     } else {
         value / power
     };
 
-    i64::try_from(timestamp_nanos).map_err(|_| {
-        exec_datafusion_err!(
-            "Decimal value {value} with scale {scale} overflows timestamp nanoseconds"
-        )
-    })
+    i64::try_from(units).map_err(|_| overflow())
 }
 
-fn decimal128_to_timestamp_nanos(
+fn decimal128_to_timestamp(
     arg: &ColumnarValue,
+    unit: TimeUnit,
     tz: Option<Arc<str>>,
 ) -> Result<ColumnarValue> {
-    match arg {
-        ColumnarValue::Scalar(ScalarValue::Decimal128(Some(value), _, scale)) => {
-            let timestamp_nanos = decimal_to_nanoseconds(*value, *scale)?;
-            Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                Some(timestamp_nanos),
-                tz,
-            )))
+    let units = match arg {
+        ColumnarValue::Scalar(ScalarValue::Decimal128(value, _, scale)) => {
+            let value = value
+                .map(|value| decimal_to_timestamp_units(value, *scale, unit))
+                .transpose()?;
+            ColumnarValue::Scalar(ScalarValue::Int64(value))
         }
-        ColumnarValue::Scalar(ScalarValue::Decimal128(None, _, _)) => Ok(
-            ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(None, tz)),
-        ),
         ColumnarValue::Array(arr) => {
             let decimal_arr = downcast_arg!(arr, Decimal128Array);
             let scale = decimal_arr.scale();
-            let result: TimestampNanosecondArray = decimal_arr
+            let units: Int64Array = decimal_arr
                 .iter()
-                .map(|v| v.map(|val| decimal_to_nanoseconds(val, scale)).transpose())
+                .map(|v| {
+                    v.map(|val| decimal_to_timestamp_units(val, scale, unit))
+                        .transpose()
+                })
                 .collect::<Result<_>>()?;
-            let result = result.with_timezone_opt(tz);
-            Ok(ColumnarValue::Array(Arc::new(result)))
+            ColumnarValue::Array(Arc::new(units))
         }
-        _ => exec_err!("Invalid Decimal128 value for to_timestamp"),
-    }
+        _ => return exec_err!("Invalid Decimal128 value for to_timestamp"),
+    };
+    int64_to_timestamp(&units, unit, tz)
 }
 
 /// to_timestamp SQL function
 ///
-/// Note: `to_timestamp` returns `Timestamp(Nanosecond)` though its arguments are interpreted as **seconds**.
-/// The supported range for integer input is between `-9223372037` and `9223372036`.
+/// Note: `to_timestamp` returns `Timestamp(Nanosecond)` (or the unit of
+/// `datafusion.execution.default_timestamp_unit`) though its arguments are interpreted as **seconds**.
+/// With nanoseconds, the supported range for integer input is between `-9223372037` and `9223372036`.
 /// Supported range for string input is between `1677-09-21T00:12:44.0` and `2262-04-11T23:47:16.0`.
 /// Please use `to_timestamp_seconds` for the input outside of supported bounds.
 /// Macro to generate the with_updated_config method for ToTimestamp* functions.
@@ -406,7 +505,7 @@ impl ScalarUDFImpl for ToTimestampFunc {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Nanosecond, self.timezone.clone()))
+        Ok(Timestamp(self.unit, self.timezone.clone()))
     }
 
     impl_with_updated_config!();
@@ -427,73 +526,42 @@ impl ScalarUDFImpl for ToTimestampFunc {
         }
 
         let tz = self.timezone.clone();
+        let unit = self.unit;
 
         match args[0].data_type() {
             Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => args[0]
                 .cast_to(&Timestamp(Second, None), None)?
-                .cast_to(&Timestamp(Nanosecond, tz), None),
-            Null | Timestamp(_, _) => args[0].cast_to(&Timestamp(Nanosecond, tz), None),
-            Float16 => match &args[0] {
-                ColumnarValue::Scalar(ScalarValue::Float16(value)) => {
-                    let timestamp_nanos =
-                        value.map(|v| (v.to_f64() * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                        timestamp_nanos,
-                        tz,
-                    )))
-                }
-                ColumnarValue::Array(arr) => {
-                    let f16_arr = downcast_arg!(arr, Float16Array);
-                    let result: TimestampNanosecondArray =
-                        f16_arr.unary(|x| (x.to_f64() * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Array(Arc::new(result.with_timezone_opt(tz))))
-                }
-                _ => exec_err!("Invalid Float16 value for to_timestamp"),
-            },
-            Float32 => match &args[0] {
-                ColumnarValue::Scalar(ScalarValue::Float32(value)) => {
-                    let timestamp_nanos =
-                        value.map(|v| (v as f64 * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                        timestamp_nanos,
-                        tz,
-                    )))
-                }
-                ColumnarValue::Array(arr) => {
-                    let f32_arr = downcast_arg!(arr, Float32Array);
-                    let result: TimestampNanosecondArray =
-                        f32_arr.unary(|x| (x as f64 * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Array(Arc::new(result.with_timezone_opt(tz))))
-                }
-                _ => exec_err!("Invalid Float32 value for to_timestamp"),
-            },
-            Float64 => match &args[0] {
-                ColumnarValue::Scalar(ScalarValue::Float64(value)) => {
-                    let timestamp_nanos = value.map(|v| (v * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                        timestamp_nanos,
-                        tz,
-                    )))
-                }
-                ColumnarValue::Array(arr) => {
-                    let f64_arr = downcast_arg!(arr, Float64Array);
-                    let result: TimestampNanosecondArray =
-                        f64_arr.unary(|x| (x * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Array(Arc::new(result.with_timezone_opt(tz))))
-                }
-                _ => exec_err!("Invalid Float64 value for to_timestamp"),
-            },
+                .cast_to(&Timestamp(unit, tz), None),
+            Null | Timestamp(_, _) => args[0].cast_to(&Timestamp(unit, tz), None),
+            Float16 | Float32 | Float64 => float_to_timestamp(&args[0], unit, tz),
             Decimal32(_, _) | Decimal64(_, _) | Decimal256(_, _) => {
                 let arg =
                     args[0].cast_to(&Decimal128(DECIMAL128_MAX_PRECISION, 9), None)?;
-                decimal128_to_timestamp_nanos(&arg, tz)
+                decimal128_to_timestamp(&arg, unit, tz)
             }
-            Decimal128(_, _) => decimal128_to_timestamp_nanos(&args[0], tz),
-            Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampNanosecondType>(
-                &args,
-                "to_timestamp",
-                tz.as_ref(),
-            ),
+            Decimal128(_, _) => decimal128_to_timestamp(&args[0], unit, tz),
+            Utf8View | LargeUtf8 | Utf8 => match unit {
+                Second => to_timestamp_impl::<TimestampSecondType>(
+                    &args,
+                    "to_timestamp",
+                    tz.as_ref(),
+                ),
+                Millisecond => to_timestamp_impl::<TimestampMillisecondType>(
+                    &args,
+                    "to_timestamp",
+                    tz.as_ref(),
+                ),
+                Microsecond => to_timestamp_impl::<TimestampMicrosecondType>(
+                    &args,
+                    "to_timestamp",
+                    tz.as_ref(),
+                ),
+                Nanosecond => to_timestamp_impl::<TimestampNanosecondType>(
+                    &args,
+                    "to_timestamp",
+                    tz.as_ref(),
+                ),
+            },
             other => {
                 exec_err!("Unsupported data type {other} for function to_timestamp")
             }
@@ -894,6 +962,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
 #[cfg(test)]
 mod tests {
 
+    use arrow::array::AsArray;
     use arrow::array::types::Int64Type;
     use arrow::array::{
         Array, PrimitiveArray, TimestampMicrosecondArray, TimestampMillisecondArray,
@@ -1027,8 +1096,9 @@ mod tests {
         let value = "99999999999999999999999999999999999999"
             .parse::<i128>()
             .unwrap();
-        let err = decimal128_to_timestamp_nanos(
+        let err = decimal128_to_timestamp(
             &ColumnarValue::Scalar(ScalarValue::Decimal128(Some(value), 38, 0)),
+            Nanosecond,
             None,
         )
         .unwrap_err()
@@ -1045,10 +1115,13 @@ mod tests {
         let array = Decimal128Array::from(vec![Some(value)])
             .with_precision_and_scale(38, 0)
             .unwrap();
-        let err =
-            decimal128_to_timestamp_nanos(&ColumnarValue::Array(Arc::new(array)), None)
-                .unwrap_err()
-                .to_string();
+        let err = decimal128_to_timestamp(
+            &ColumnarValue::Array(Arc::new(array)),
+            Nanosecond,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
 
         assert_contains!(err, "overflows timestamp nanoseconds");
     }
@@ -1976,19 +2049,282 @@ mod tests {
     #[test]
     fn test_decimal_to_nanoseconds_negative_scale() {
         // scale -2: internal value 5 represents 5 * 10^2 = 500 seconds
-        let nanos = decimal_to_nanoseconds(5, -2).unwrap();
+        let nanos = decimal_to_timestamp_units(5, -2, Nanosecond).unwrap();
         assert_eq!(nanos, 500_000_000_000); // 500 seconds in nanoseconds
 
         // scale -1: internal value 10 represents 10 * 10^1 = 100 seconds
-        let nanos = decimal_to_nanoseconds(10, -1).unwrap();
+        let nanos = decimal_to_timestamp_units(10, -1, Nanosecond).unwrap();
         assert_eq!(nanos, 100_000_000_000);
 
         // scale 0: internal value 5 represents 5 seconds
-        let nanos = decimal_to_nanoseconds(5, 0).unwrap();
+        let nanos = decimal_to_timestamp_units(5, 0, Nanosecond).unwrap();
         assert_eq!(nanos, 5_000_000_000);
 
         // scale 3: internal value 1500 represents 1.5 seconds
-        let nanos = decimal_to_nanoseconds(1500, 3).unwrap();
+        let nanos = decimal_to_timestamp_units(1500, 3, Nanosecond).unwrap();
         assert_eq!(nanos, 1_500_000_000);
+    }
+
+    /// `to_timestamp(arg)` with `datafusion.execution.default_timestamp_unit = setting`,
+    /// as the type and the number of units since the epoch.
+    fn to_timestamp_with_unit(
+        setting: &str,
+        arg: ScalarValue,
+    ) -> Result<(DataType, Option<i64>)> {
+        let config = config_with_unit(setting);
+        let udf = ToTimestampFunc::new_with_config(&config);
+        let return_type = udf.return_type(&[arg.data_type()])?;
+        let result = udf.invoke_with_args(ScalarFunctionArgs {
+            arg_fields: vec![Field::new("arg", arg.data_type(), true).into()],
+            args: vec![ColumnarValue::Scalar(arg)],
+            number_rows: 1,
+            return_field: Field::new("f", return_type.clone(), true).into(),
+            config_options: Arc::new(config),
+        })?;
+        let ColumnarValue::Scalar(result) = result else {
+            panic!("expected a scalar");
+        };
+        assert_eq!(result.data_type(), return_type, "{setting}");
+        let ScalarValue::Int64(units) = result.cast_to(&Int64)? else {
+            panic!("expected an Int64");
+        };
+        Ok((return_type, units))
+    }
+
+    #[test]
+    fn to_timestamp_default_unit_string_numeric_and_decimal() -> Result<()> {
+        let utf8 = |s: &str| ScalarValue::Utf8(Some(s.to_string()));
+        // (input, expected units for s, ms, us and ns)
+        let cases = [
+            // strings are parsed into the unit, digits finer than it are dropped
+            (
+                utf8("2020-01-01T00:00:01.123456789"),
+                [1_577_836_801, 1_577_836_801_123, 1_577_836_801_123_456]
+                    .into_iter()
+                    .map(Some)
+                    .chain([Some(1_577_836_801_123_456_789)])
+                    .collect::<Vec<_>>(),
+            ),
+            // before the epoch, toward zero like `to_timestamp_{seconds,millis,micros}`
+            (
+                utf8("1969-12-31T23:59:59.5"),
+                vec![Some(0), Some(-500), Some(-500_000), Some(-500_000_000)],
+            ),
+            // the sentinels are only out of range in nanoseconds
+            (
+                utf8("9999-12-31"),
+                vec![
+                    Some(253_402_214_400),
+                    Some(253_402_214_400_000),
+                    Some(253_402_214_400_000_000),
+                    None,
+                ],
+            ),
+            (
+                utf8("0001-01-01"),
+                vec![
+                    Some(-62_135_596_800),
+                    Some(-62_135_596_800_000),
+                    Some(-62_135_596_800_000_000),
+                    None,
+                ],
+            ),
+            // integers are seconds
+            (
+                ScalarValue::Int64(Some(1_700_000_000)),
+                vec![
+                    Some(1_700_000_000),
+                    Some(1_700_000_000_000),
+                    Some(1_700_000_000_000_000),
+                    Some(1_700_000_000_000_000_000),
+                ],
+            ),
+            (
+                ScalarValue::Int32(Some(-1)),
+                vec![
+                    Some(-1),
+                    Some(-1_000),
+                    Some(-1_000_000),
+                    Some(-1_000_000_000),
+                ],
+            ),
+            // floats are seconds with a fraction, truncated toward zero
+            (
+                ScalarValue::Float64(Some(1.5)),
+                vec![Some(1), Some(1_500), Some(1_500_000), Some(1_500_000_000)],
+            ),
+            (
+                ScalarValue::Float64(Some(-1.5)),
+                vec![
+                    Some(-1),
+                    Some(-1_500),
+                    Some(-1_500_000),
+                    Some(-1_500_000_000),
+                ],
+            ),
+            (
+                ScalarValue::Float32(Some(0.25)),
+                vec![Some(0), Some(250), Some(250_000), Some(250_000_000)],
+            ),
+            // decimals are seconds too
+            (
+                ScalarValue::Decimal128(Some(1_123_456_789), 20, 9),
+                vec![Some(1), Some(1_123), Some(1_123_456), Some(1_123_456_789)],
+            ),
+            (
+                ScalarValue::Decimal128(Some(-1_123_456_789), 20, 9),
+                vec![
+                    Some(-1),
+                    Some(-1_123),
+                    Some(-1_123_456),
+                    Some(-1_123_456_789),
+                ],
+            ),
+            (
+                ScalarValue::Decimal128(None, 20, 9),
+                vec![None, None, None, None],
+            ),
+            // out of range of nanoseconds, in range of the others
+            (
+                ScalarValue::Int64(Some(9_223_372_037)),
+                vec![
+                    Some(9_223_372_037),
+                    Some(9_223_372_037_000),
+                    Some(9_223_372_037_000_000),
+                    None,
+                ],
+            ),
+        ];
+        let units = [
+            ("s", Second),
+            ("ms", Millisecond),
+            ("us", Microsecond),
+            ("ns", Nanosecond),
+        ];
+        for (input, expected) in cases {
+            for ((setting, unit), expected) in units.into_iter().zip(expected) {
+                let actual = to_timestamp_with_unit(setting, input.clone());
+                match (actual, expected) {
+                    (Ok((data_type, value)), Some(expected)) => {
+                        assert_eq!(data_type, Timestamp(unit, None));
+                        assert_eq!(value, Some(expected), "{input:?} with {setting}");
+                    }
+                    // a value out of range is an error, as it has always been
+                    (Err(_), None) => {}
+                    // NULL
+                    (Ok((data_type, value)), None) if input.is_null() => {
+                        assert_eq!(data_type, Timestamp(unit, None));
+                        assert_eq!(value, None);
+                    }
+                    (actual, expected) => {
+                        panic!("{input:?} with {setting}: {actual:?}, {expected:?}")
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn to_timestamp_default_unit_null_and_timestamp_input() -> Result<()> {
+        for (setting, unit) in [("s", Second), ("us", Microsecond), ("ns", Nanosecond)] {
+            let (data_type, value) = to_timestamp_with_unit(setting, ScalarValue::Null)?;
+            assert_eq!((data_type, value), (Timestamp(unit, None), None));
+
+            // A timestamp is converted to the unit, as before
+            let (data_type, value) = to_timestamp_with_unit(
+                setting,
+                ScalarValue::TimestampMillisecond(Some(1_500), None),
+            )?;
+            let expected = 1_500 * units_per_second(unit) / 1_000;
+            assert_eq!((data_type, value), (Timestamp(unit, None), Some(expected)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn to_timestamp_default_unit_formats_and_arrays() -> Result<()> {
+        let config = config_with_unit("us");
+        let udf = ToTimestampFunc::new_with_config(&config);
+        let args = |args: Vec<ColumnarValue>| ScalarFunctionArgs {
+            arg_fields: args
+                .iter()
+                .map(|a| Field::new("arg", a.data_type(), true).into())
+                .collect(),
+            args,
+            number_rows: 2,
+            return_field: Field::new("f", Timestamp(Microsecond, None), true).into(),
+            config_options: Arc::new(config.clone()),
+        };
+
+        // strings with a format
+        let ColumnarValue::Array(array) = udf.invoke_with_args(args(vec![
+            ColumnarValue::Array(Arc::new(StringArray::from(vec![
+                Some("01/02/9999 03:04:05.123456789"),
+                None,
+            ]))),
+            ColumnarValue::Scalar(ScalarValue::from("%m/%d/%Y %H:%M:%S%.f")),
+        ]))?
+        else {
+            panic!("expected an array");
+        };
+        let array = array.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(array.value(0), 253_370_862_245_123_456);
+        assert!(array.is_null(1));
+
+        // floats
+        let ColumnarValue::Array(array) =
+            udf.invoke_with_args(args(vec![ColumnarValue::Array(Arc::new(
+                Float64Array::from(vec![Some(1.000_000_9), Some(-2.5)]),
+            ))]))?
+        else {
+            panic!("expected an array");
+        };
+        let array = array.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(array.values().to_vec(), vec![1_000_000, -2_500_000]);
+
+        // decimals
+        let decimals = Decimal128Array::from(vec![Some(12_345), None])
+            .with_precision_and_scale(10, 3)?;
+        let ColumnarValue::Array(array) =
+            udf.invoke_with_args(args(vec![ColumnarValue::Array(Arc::new(decimals))]))?
+        else {
+            panic!("expected an array");
+        };
+        let array = array.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(array.value(0), 12_345_000);
+        assert!(array.is_null(1));
+        Ok(())
+    }
+
+    #[test]
+    fn to_timestamp_default_unit_overflow_names_the_unit() {
+        let value = i128::MAX;
+        for (unit, name) in [
+            (Second, "seconds"),
+            (Millisecond, "milliseconds"),
+            (Microsecond, "microseconds"),
+            (Nanosecond, "nanoseconds"),
+        ] {
+            // 10^-scale seconds per unit of value: out of range of an i64 in any unit
+            let err = decimal_to_timestamp_units(value, 0, unit)
+                .unwrap_err()
+                .to_string();
+            assert_contains!(err, format!("overflows timestamp {name}"));
+        }
+        // The suffixed functions never read the setting
+        let config = config_with_unit("us");
+        assert_eq!(
+            ToTimestampNanosFunc::new_with_config(&config)
+                .return_type(&[Utf8])
+                .unwrap(),
+            Timestamp(Nanosecond, None)
+        );
+        assert_eq!(
+            ToTimestampSecondsFunc::new_with_config(&config)
+                .return_type(&[Utf8])
+                .unwrap(),
+            Timestamp(Second, None)
+        );
     }
 }

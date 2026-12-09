@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::datetime::common::parse_tz;
 use arrow::array::temporal_conversions::{
     MICROSECONDS, MILLISECONDS, NANOSECONDS, as_datetime_with_timezone,
-    timestamp_ns_to_datetime,
+    timestamp_ms_to_datetime, timestamp_ns_to_datetime, timestamp_s_to_datetime,
+    timestamp_us_to_datetime,
 };
 use arrow::array::timezone::Tz;
 use arrow::array::types::{
@@ -24,6 +25,7 @@ use arrow::datatypes::DataType::{self, Date32, Date64, Time32, Time64, Timestamp
 use arrow::datatypes::TimeUnit::{self, Microsecond, Millisecond, Nanosecond, Second};
 use arrow::datatypes::{Field, FieldRef};
 use datafusion_common::cast::as_primitive_array;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::types::{NativeType, logical_date, logical_string};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{
@@ -34,7 +36,8 @@ use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
     Cast, ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility, interval_arithmetic::Interval,
+    ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    interval_arithmetic::Interval,
 };
 use datafusion_expr_common::signature::{Coercion, TypeSignatureClass};
 use datafusion_macros::user_doc;
@@ -179,6 +182,9 @@ impl DateTruncGranularityExt for DatePart {
 pub struct DateTruncFunc {
     signature: Signature,
     aliases: Vec<String>,
+    /// The unit a string, a date or `NULL` is truncated in:
+    /// `datafusion.execution.default_timestamp_unit`
+    unit: TimeUnit,
 }
 
 impl Default for DateTruncFunc {
@@ -189,6 +195,13 @@ impl Default for DateTruncFunc {
 
 impl DateTruncFunc {
     pub fn new() -> Self {
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// A string, a date or `NULL` is truncated as a timestamp of
+    /// `datafusion.execution.default_timestamp_unit`; a timestamp keeps its own unit.
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
+        let unit = config.execution.default_timestamp_unit.into();
         Self {
             signature: Signature::one_of(
                 vec![
@@ -201,7 +214,7 @@ impl DateTruncFunc {
                                 TypeSignatureClass::Native(logical_string()),
                                 TypeSignatureClass::Native(logical_date()),
                             ],
-                            NativeType::Timestamp(Nanosecond, None),
+                            NativeType::Timestamp(unit, None),
                         ),
                     ]),
                     TypeSignature::Coercible(vec![
@@ -212,6 +225,7 @@ impl DateTruncFunc {
                 Volatility::Immutable,
             ),
             aliases: vec![String::from("datetrunc")],
+            unit,
         }
     }
 }
@@ -225,6 +239,14 @@ impl ScalarUDFImpl for DateTruncFunc {
         &self.signature
     }
 
+    /// `None` when the setting is the one the function has, so that an unrelated
+    /// `SET` does not register it again over a function of the same name or alias
+    /// (`datetrunc`, `datepart`, `date_format`) that a user or crate replaced.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let updated = Self::new_with_config(config);
+        (updated != *self).then(|| updated.into())
+    }
+
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         internal_err!("return_field_from_args should be called instead")
     }
@@ -232,7 +254,7 @@ impl ScalarUDFImpl for DateTruncFunc {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let field = &args.arg_fields[1];
         let return_type = if field.data_type().is_null() {
-            Timestamp(Nanosecond, None)
+            Timestamp(self.unit, None)
         } else {
             field.data_type().clone()
         };
@@ -326,7 +348,9 @@ impl ScalarUDFImpl for DateTruncFunc {
         Ok(match array {
             ColumnarValue::Scalar(ScalarValue::Null) => {
                 // NULL input returns NULL timestamp
-                ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(None, None))
+                ColumnarValue::Scalar(ScalarValue::try_new_null(&Timestamp(
+                    self.unit, None,
+                ))?)
             }
             ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(v, tz_opt)) => {
                 process_scalar::<TimestampNanosecondType>(
@@ -488,7 +512,8 @@ impl ScalarUDFImpl for DateTruncFunc {
         };
 
         // Try to extract bounds for date columns
-        if let Some(result) = date_column_preimage(col_expr, lit_expr, granularity, info)
+        if let Some(result) =
+            date_column_preimage(col_expr, lit_expr, granularity, self.unit, info)
         {
             return Ok(result);
         }
@@ -716,7 +741,7 @@ fn is_utc(tz: &str) -> bool {
 }
 
 /// Extract an `i64` timestamp value from a date literal wrapped in a CAST
-/// (e.g. `Cast(date_col, Timestamp(ns))`)
+/// (e.g. `Cast(date_col, Timestamp(ns))`, in the unit the signature casts to)
 ///
 /// Needed because `unwrap_cast_in_comparison` doesn't currently support Date
 /// targets, see <https://github.com/apache/datafusion/issues/26289>. Without this
@@ -729,13 +754,14 @@ fn date_column_preimage(
     col_expr: &Expr,
     lit_expr: &Expr,
     granularity: DatePart,
+    unit: TimeUnit,
     info: &SimplifyContext,
 ) -> Option<PreimageResult> {
-    // The signature wraps Date columns as exactly Cast(_, Timestamp(Nanosecond, None)).
+    // The signature wraps Date columns as exactly Cast(_, Timestamp(unit, None)).
     let Expr::Cast(Cast { expr: inner, field }) = col_expr else {
         return None;
     };
-    if !matches!(field.data_type(), Timestamp(Nanosecond, None)) {
+    if *field.data_type() != Timestamp(unit, None) {
         return None;
     }
     let inner_type = info.get_data_type(inner).ok()?;
@@ -743,13 +769,21 @@ fn date_column_preimage(
         return None;
     }
 
-    // The post-coercion literal is Timestamp(ns) with no tz. Anything not at
+    // The post-coercion literal is Timestamp(unit) with no tz. Anything not at
     // midnight UTC can never equal date_trunc(g, date_col); bail so the
     // unsimplified predicate runs and returns its (empty) result.
-    let (ts_ns, Nanosecond, None) = lit_expr.as_literal()?.try_as_timestamp()? else {
+    let (value, lit_unit, None) = lit_expr.as_literal()?.try_as_timestamp()? else {
         return None;
     };
-    let dt = timestamp_ns_to_datetime(ts_ns)?;
+    if lit_unit != unit {
+        return None;
+    }
+    let dt = match unit {
+        Second => timestamp_s_to_datetime(value),
+        Millisecond => timestamp_ms_to_datetime(value),
+        Microsecond => timestamp_us_to_datetime(value),
+        Nanosecond => timestamp_ns_to_datetime(value),
+    }?;
     if dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)? {
         return None;
     }
@@ -1336,11 +1370,13 @@ fn general_date_trunc(
 mod tests {
     use std::sync::Arc;
 
+    use crate::datetime::date_trunc::timestamp_to_scalar;
     use crate::datetime::date_trunc::{
         DateTruncFunc, NANOS_PER_MICROSECOND, date_trunc_coarse, general_date_trunc,
         general_date_trunc_array_fine_granularity, parse_granularity,
     };
 
+    use crate::datetime::common::coerced_types;
     use arrow::array::cast::as_primitive_array;
     use arrow::array::types::{
         ArrowTimestampType, TimestampMicrosecondType, TimestampMillisecondType,
@@ -1357,8 +1393,11 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_common::config::ConfigOptions;
     use datafusion_expr::interval_arithmetic::Interval;
+    use datafusion_expr::preimage::PreimageResult;
     use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
-    use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
+    use datafusion_expr::{
+        ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    };
 
     #[test]
     fn output_ordering_respects_timestamp_timezone() {
@@ -2367,6 +2406,234 @@ mod tests {
             } else {
                 panic!("unexpected column type");
             }
+        }
+    }
+
+    /// `coerced_types(args)` of `date_trunc` with the setting
+    fn date_trunc_coerced(setting: &str, args: &[DataType]) -> Vec<DataType> {
+        let udf = ScalarUDF::from(DateTruncFunc::new_with_config(
+            &crate::datetime::common::config_with_unit(setting),
+        ));
+        coerced_types(args, &udf).unwrap()
+    }
+
+    #[test]
+    fn date_trunc_default_unit_of_strings_dates_and_null() {
+        for (setting, unit) in [
+            ("s", TimeUnit::Second),
+            ("ms", TimeUnit::Millisecond),
+            ("us", TimeUnit::Microsecond),
+            ("ns", TimeUnit::Nanosecond),
+        ] {
+            let timestamp = DataType::Timestamp(unit, None);
+            // A string and a date are read in the unit of the setting
+            for input in [DataType::Utf8, DataType::Date32, DataType::Date64] {
+                assert_eq!(
+                    date_trunc_coerced(setting, &[DataType::Utf8, input.clone()]),
+                    vec![DataType::Utf8, timestamp.clone()],
+                    "{input} with {setting}"
+                );
+            }
+            // A timestamp keeps its own unit and time zone
+            for input in [
+                DataType::Timestamp(TimeUnit::Second, None),
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+05:30".into())),
+            ] {
+                assert_eq!(
+                    date_trunc_coerced(setting, &[DataType::Utf8, input.clone()]),
+                    vec![DataType::Utf8, input.clone()],
+                    "{input} with {setting}"
+                );
+            }
+
+            // NULL stays untyped and gives a NULL timestamp of the unit
+            let func = DateTruncFunc::new_with_config(
+                &crate::datetime::common::config_with_unit(setting),
+            );
+            let field = func
+                .return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &[
+                        Field::new("p", DataType::Utf8, false).into(),
+                        Field::new("n", DataType::Null, true).into(),
+                    ],
+                    scalar_arguments: &[None, None],
+                })
+                .unwrap();
+            assert_eq!(field.data_type(), &timestamp, "{setting}");
+            let result = func
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Scalar(ScalarValue::from("day")),
+                        ColumnarValue::Scalar(ScalarValue::Null),
+                    ],
+                    arg_fields: vec![
+                        Field::new("p", DataType::Utf8, false).into(),
+                        Field::new("n", DataType::Null, true).into(),
+                    ],
+                    number_rows: 1,
+                    return_field: field,
+                    config_options: Arc::new(ConfigOptions::default()),
+                })
+                .unwrap();
+            let ColumnarValue::Scalar(result) = result else {
+                panic!("expected a scalar");
+            };
+            assert_eq!(result, ScalarValue::try_new_null(&timestamp).unwrap());
+        }
+    }
+
+    #[test]
+    fn with_updated_config_only_changes_the_function_for_another_unit() {
+        let default = DateTruncFunc::new();
+        // An unrelated setting leaves it, so it does not replace a function of the
+        // same name that was registered over it
+        let mut config = ConfigOptions::default();
+        config.execution.time_zone = Some("+05:30".parse().unwrap());
+        assert!(default.with_updated_config(&config).is_none());
+        assert!(
+            default
+                .with_updated_config(&ConfigOptions::default())
+                .is_none()
+        );
+        // the unit does
+        let updated = default
+            .with_updated_config(&crate::datetime::common::config_with_unit("us"))
+            .unwrap();
+        assert_eq!(
+            coerced_types(&[DataType::Utf8, DataType::Date32], &updated).unwrap(),
+            vec![
+                DataType::Utf8,
+                DataType::Timestamp(TimeUnit::Microsecond, None)
+            ]
+        );
+        assert!(
+            updated
+                .inner()
+                .with_updated_config(&crate::datetime::common::config_with_unit("us"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn date_trunc_keeps_the_nanosecond_default_without_a_setting() {
+        for func in [
+            DateTruncFunc::new(),
+            DateTruncFunc::default(),
+            DateTruncFunc::new_with_config(&ConfigOptions::default()),
+        ] {
+            let udf = ScalarUDF::from(func);
+            assert_eq!(
+                coerced_types(&[DataType::Utf8, DataType::Date32], &udf).unwrap(),
+                vec![
+                    DataType::Utf8,
+                    DataType::Timestamp(TimeUnit::Nanosecond, None)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn date_trunc_of_the_maximum_date_in_microseconds() {
+        // 9999-12-31 is out of range of nanoseconds
+        let udf = DateTruncFunc::new_with_config(
+            &crate::datetime::common::config_with_unit("us"),
+        );
+        // 9999-12-31T10:11:12.123456
+        let value = 253_402_251_072_123_456;
+        let result = udf
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Scalar(ScalarValue::from("day")),
+                    ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(
+                        Some(value),
+                        None,
+                    )),
+                ],
+                arg_fields: vec![
+                    Field::new("p", DataType::Utf8, false).into(),
+                    Field::new(
+                        "t",
+                        DataType::Timestamp(TimeUnit::Microsecond, None),
+                        true,
+                    )
+                    .into(),
+                ],
+                number_rows: 1,
+                return_field: Field::new(
+                    "f",
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                    true,
+                )
+                .into(),
+                config_options: Arc::new(ConfigOptions::default()),
+            })
+            .unwrap();
+        let ColumnarValue::Scalar(result) = result else {
+            panic!("expected a scalar");
+        };
+        assert_eq!(
+            result,
+            ScalarValue::TimestampMicrosecond(Some(253_402_214_400_000_000), None)
+        );
+    }
+
+    #[test]
+    fn date_trunc_preimage_of_a_date_column_in_the_unit_of_the_setting() {
+        use arrow::datatypes::Schema;
+        use datafusion_common::DFSchema;
+        use datafusion_expr::simplify::SimplifyContext;
+        use datafusion_expr::{Cast, Expr, col, lit};
+
+        let schema = Arc::new(
+            DFSchema::try_from(Schema::new(vec![Field::new(
+                "d",
+                DataType::Date32,
+                true,
+            )]))
+            .unwrap(),
+        );
+        let info = SimplifyContext::builder().with_schema(schema).build();
+
+        for (setting, unit, midnight_9999_12_31) in [
+            ("s", TimeUnit::Second, 253_402_214_400),
+            ("ms", TimeUnit::Millisecond, 253_402_214_400_000),
+            ("us", TimeUnit::Microsecond, 253_402_214_400_000_000),
+        ] {
+            let func = DateTruncFunc::new_with_config(
+                &crate::datetime::common::config_with_unit(setting),
+            );
+            // As the signature wraps it: a Date column cast to the unit of the setting
+            let column = Expr::Cast(Cast::new(
+                Box::new(col("d")),
+                DataType::Timestamp(unit, None),
+            ));
+            let literal = lit(timestamp_to_scalar(unit, midnight_9999_12_31, None));
+            let PreimageResult::Range { expr, interval } = func
+                .preimage(&[lit("day"), column.clone()], &literal, &info)
+                .unwrap()
+            else {
+                panic!("expected a range with {setting}");
+            };
+            assert_eq!(expr, col("d"));
+            // [9999-12-31, 10000-01-01) as Date32
+            assert_eq!(interval.lower(), &ScalarValue::Date32(Some(2_932_896)));
+            assert_eq!(interval.upper(), &ScalarValue::Date32(Some(2_932_897)));
+
+            // The cast of another unit is not the signature's, so it is left alone
+            let other = DateTruncFunc::new_with_config(
+                &crate::datetime::common::config_with_unit(if setting == "s" {
+                    "ms"
+                } else {
+                    "s"
+                }),
+            );
+            assert!(matches!(
+                other
+                    .preimage(&[lit("day"), column], &literal, &info)
+                    .unwrap(),
+                PreimageResult::None
+            ));
         }
     }
 }

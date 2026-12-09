@@ -1187,22 +1187,7 @@ impl SessionContext {
 
             // Re-initialize any UDFs that depend on configuration
             // This allows both built-in and custom functions to respond to configuration changes
-            let config_options = state.config().options();
-
-            // Collect updated UDFs in a separate vector
-            let udfs_to_update: Vec<_> = state
-                .scalar_functions()
-                .values()
-                .filter_map(|udf| {
-                    udf.inner()
-                        .with_updated_config(config_options)
-                        .map(Arc::new)
-                })
-                .collect();
-
-            for udf in udfs_to_update {
-                state.register_udf(udf)?;
-            }
+            Self::refresh_config_dependent_udfs(&mut state);
         }
 
         Ok(())
@@ -1218,22 +1203,37 @@ impl SessionContext {
         state.config_mut().options_mut().reset(&variable)?;
 
         // Refresh UDFs to ensure configuration-dependent behavior updates
-        let config_options = state.config().options();
-        let udfs_to_update: Vec<_> = state
-            .scalar_functions()
-            .values()
-            .filter_map(|udf| {
-                udf.inner()
-                    .with_updated_config(config_options)
-                    .map(Arc::new)
-            })
-            .collect();
-
-        for udf in udfs_to_update {
-            state.register_udf(udf)?;
-        }
+        Self::refresh_config_dependent_udfs(&mut state);
 
         Ok(())
+    }
+
+    /// Replaces each scalar function that depends on the configuration by its update,
+    /// after `SET` or `RESET` changed the configuration.
+    ///
+    /// The update takes the place of the function only under the names that still hold
+    /// that function. It is not registered again with [`FunctionRegistry::register_udf`],
+    /// which would install the canonical name and every alias, and so take back a name
+    /// that a user registered another function under when the built-in is found through
+    /// an alias that survives (`ifnull` for `nvl`, `datetrunc` for `date_trunc`).
+    fn refresh_config_dependent_udfs(state: &mut SessionState) {
+        let config_options = state.config().options();
+        // The functions, once each: a function is held by its name and by its aliases
+        let mut updates: Vec<(Arc<ScalarUDF>, Arc<ScalarUDF>)> = vec![];
+        for udf in state.scalar_functions().values() {
+            if updates
+                .iter()
+                .any(|(old, _)| Arc::ptr_eq(old.inner(), udf.inner()))
+            {
+                continue;
+            }
+            if let Some(updated) = udf.inner().with_updated_config(config_options) {
+                updates.push((Arc::clone(udf), Arc::new(updated)));
+            }
+        }
+        for (old, new) in &updates {
+            state.replace_scalar_function(old, new);
+        }
     }
 
     fn set_runtime_variable(&self, variable: &str, value: &str) -> Result<()> {

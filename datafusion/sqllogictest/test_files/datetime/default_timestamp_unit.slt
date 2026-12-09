@@ -12,6 +12,9 @@
 ## An explicit precision, `TIMESTAMP(0 | 3 | 6 | 9)`, and the suffixed
 ## `to_timestamp_seconds | millis | micros | nanos` are never affected.
 ##
+## `now()`, `to_timestamp()` and the fallbacks of `date_trunc`, `date_part`, `date_bin`,
+## `to_char` and `to_local_time` for a string, a date or NULL read it too.
+##
 ## Related: https://github.com/apache/datafusion/issues/27995
 ##########
 
@@ -2620,40 +2623,1458 @@ statement ok
 RESET datafusion.execution.time_zone;
 
 ##########
-## Not affected yet
+## `now()`, `to_timestamp()` and the implicit fallbacks of the date functions read the setting
+##
+## Phase 2. With each setting, the type and the value; ns is what it always was.
+## The expected values are computed outside the engine, in exact integer arithmetic.
 ##########
+
+##########
+## now() and current_timestamp: the unit of the setting, truncated, with the time zone
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TT
+SELECT arrow_typeof(now()), arrow_typeof(current_timestamp);
+----
+Timestamp(ns) Timestamp(ns)
+
+query BB
+SELECT now() > TIMESTAMP '2020-01-01 00:00:00', now() = current_timestamp;
+----
+true true
+
+query T
+SELECT arrow_typeof(now() - INTERVAL '1 day');
+----
+Timestamp(ns)
 
 statement ok
 SET datafusion.execution.default_timestamp_unit = 'us';
 
-# `now`, `to_timestamp` and the implicit fallbacks of date functions do not take the
-# setting yet. They are the second step.
 # with us
 query TT
-SELECT arrow_typeof(to_timestamp('2000-01-01')) AS a, arrow_typeof(to_timestamp(946684800)) AS b;
+SELECT arrow_typeof(now()), arrow_typeof(current_timestamp);
 ----
-Timestamp(ns) Timestamp(ns)
+Timestamp(µs) Timestamp(µs)
+
+query BB
+SELECT now() > TIMESTAMP '2020-01-01 00:00:00', now() = current_timestamp;
+----
+true true
+
+query B
+SELECT arrow_cast(arrow_cast(now(), 'Timestamp(ns)'), 'Int64') % 1000 = 0;
+----
+true
 
 query T
-SELECT arrow_typeof(date_trunc('day', DATE '2000-01-01'));
+SELECT arrow_typeof(now() - INTERVAL '1 day');
 ----
-Timestamp(ns)
+Timestamp(µs)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms
+query TT
+SELECT arrow_typeof(now()), arrow_typeof(current_timestamp);
+----
+Timestamp(ms) Timestamp(ms)
+
+query BB
+SELECT now() > TIMESTAMP '2020-01-01 00:00:00', now() = current_timestamp;
+----
+true true
+
+query B
+SELECT arrow_cast(arrow_cast(now(), 'Timestamp(ns)'), 'Int64') % 1000000 = 0;
+----
+true
+
+query T
+SELECT arrow_typeof(now() - INTERVAL '1 day');
+----
+Timestamp(ms)
 
 statement ok
 SET datafusion.execution.default_timestamp_unit = 's';
 
-# `now`, `to_timestamp` and the implicit fallbacks of date functions do not take the
-# setting yet. They are the second step.
 # with s
 query TT
-SELECT arrow_typeof(to_timestamp('2000-01-01')) AS a, arrow_typeof(to_timestamp(946684800)) AS b;
+SELECT arrow_typeof(now()), arrow_typeof(current_timestamp);
+----
+Timestamp(s) Timestamp(s)
+
+query BB
+SELECT now() > TIMESTAMP '2020-01-01 00:00:00', now() = current_timestamp;
+----
+true true
+
+query B
+SELECT arrow_cast(arrow_cast(now(), 'Timestamp(ns)'), 'Int64') % 1000000000 = 0;
+----
+true
+
+query T
+SELECT arrow_typeof(now() - INTERVAL '1 day');
+----
+Timestamp(s)
+
+# with a time zone
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+statement ok
+SET datafusion.execution.time_zone = '+05:30';
+
+query TTT
+SELECT arrow_typeof(now()), arrow_typeof(to_timestamp(1)), arrow_typeof(to_timestamp('2000-01-01'));
+----
+Timestamp(ns, "+05:30") Timestamp(ns, "+05:30") Timestamp(ns, "+05:30")
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+statement ok
+SET datafusion.execution.time_zone = '+05:30';
+
+query TTT
+SELECT arrow_typeof(now()), arrow_typeof(to_timestamp(1)), arrow_typeof(to_timestamp('2000-01-01'));
+----
+Timestamp(µs, "+05:30") Timestamp(µs, "+05:30") Timestamp(µs, "+05:30")
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+statement ok
+SET datafusion.execution.time_zone = '+05:30';
+
+query TTT
+SELECT arrow_typeof(now()), arrow_typeof(to_timestamp(1)), arrow_typeof(to_timestamp('2000-01-01'));
+----
+Timestamp(ms, "+05:30") Timestamp(ms, "+05:30") Timestamp(ms, "+05:30")
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+statement ok
+SET datafusion.execution.time_zone = '+05:30';
+
+query TTT
+SELECT arrow_typeof(now()), arrow_typeof(to_timestamp(1)), arrow_typeof(to_timestamp('2000-01-01'));
+----
+Timestamp(s, "+05:30") Timestamp(s, "+05:30") Timestamp(s, "+05:30")
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+##########
+## to_timestamp(): parsed and converted straight into the unit
+##
+## Integers are seconds; floats are seconds with a fraction; digits finer than the
+## unit are dropped toward zero, as `to_timestamp_{seconds,millis,micros}` do.
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query TI
+SELECT arrow_typeof(to_timestamp(1700000000)), arrow_cast(to_timestamp(1700000000), 'Int64');
+----
+Timestamp(ns) 1700000000000000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1)), arrow_cast(to_timestamp(-1), 'Int64');
+----
+Timestamp(ns) -1000000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(7 AS INT))), arrow_cast(to_timestamp(CAST(7 AS INT)), 'Int64');
+----
+Timestamp(ns) 7000000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(9223372036)), arrow_cast(to_timestamp(9223372036), 'Int64');
+----
+Timestamp(ns) 9223372036000000000
+
+query error overflow|exceeds|out of range|Overflow|Cannot cast
+SELECT arrow_typeof(to_timestamp(9223372037)), arrow_cast(to_timestamp(9223372037), 'Int64');
+
+query TI
+SELECT arrow_typeof(to_timestamp(1.5)), arrow_cast(to_timestamp(1.5), 'Int64');
+----
+Timestamp(ns) 1500000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1.5)), arrow_cast(to_timestamp(-1.5), 'Int64');
+----
+Timestamp(ns) -1500000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(0.125)), arrow_cast(to_timestamp(0.125), 'Int64');
+----
+Timestamp(ns) 125000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-0.125)), arrow_cast(to_timestamp(-0.125), 'Int64');
+----
+Timestamp(ns) -125000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(4.76837158203125e-07)), arrow_cast(to_timestamp(4.76837158203125e-07), 'Int64');
+----
+Timestamp(ns) 476
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(ns) 1123456789
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(ns) -1123456789
+
+query TI
+SELECT arrow_typeof(to_timestamp('2020-01-01T00:00:01.123456789')), arrow_cast(to_timestamp('2020-01-01T00:00:01.123456789'), 'Int64');
+----
+Timestamp(ns) 1577836801123456789
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.5')), arrow_cast(to_timestamp('1969-12-31T23:59:59.5'), 'Int64');
+----
+Timestamp(ns) -500000000
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.9999995')), arrow_cast(to_timestamp('1969-12-31T23:59:59.9999995'), 'Int64');
+----
+Timestamp(ns) -500
+
+query error The dates that can be represented as nanoseconds
+SELECT arrow_typeof(to_timestamp('9999-12-31')), arrow_cast(to_timestamp('9999-12-31'), 'Int64');
+
+query error The dates that can be represented as nanoseconds
+SELECT arrow_typeof(to_timestamp('0001-01-01')), arrow_cast(to_timestamp('0001-01-01'), 'Int64');
+
+query TI
+SELECT arrow_typeof(to_timestamp('2262-04-11T23:47:16.854775807')), arrow_cast(to_timestamp('2262-04-11T23:47:16.854775807'), 'Int64');
+----
+Timestamp(ns) 9223372036854775807
+
+query error The dates that can be represented as nanoseconds
+SELECT arrow_typeof(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f')), arrow_cast(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f'), 'Int64');
+
+query TI
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)')), 'Int64');
+----
+Timestamp(ns) 946684800123456789
+
+query error The dates that can be represented as nanoseconds
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)')), 'Int64');
+
+query TT
+SELECT arrow_typeof(to_timestamp(NULL)), arrow_cast(to_timestamp(NULL), 'Utf8');
+----
+Timestamp(ns) NULL
+
+query TT
+SELECT arrow_typeof(to_timestamp(CAST(NULL AS VARCHAR))) AS a, arrow_typeof(to_timestamp(CAST(NULL AS DOUBLE))) AS b;
 ----
 Timestamp(ns) Timestamp(ns)
 
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TI
+SELECT arrow_typeof(to_timestamp(1700000000)), arrow_cast(to_timestamp(1700000000), 'Int64');
+----
+Timestamp(µs) 1700000000000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1)), arrow_cast(to_timestamp(-1), 'Int64');
+----
+Timestamp(µs) -1000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(7 AS INT))), arrow_cast(to_timestamp(CAST(7 AS INT)), 'Int64');
+----
+Timestamp(µs) 7000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(9223372036)), arrow_cast(to_timestamp(9223372036), 'Int64');
+----
+Timestamp(µs) 9223372036000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(9223372037)), arrow_cast(to_timestamp(9223372037), 'Int64');
+----
+Timestamp(µs) 9223372037000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(1.5)), arrow_cast(to_timestamp(1.5), 'Int64');
+----
+Timestamp(µs) 1500000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1.5)), arrow_cast(to_timestamp(-1.5), 'Int64');
+----
+Timestamp(µs) -1500000
+
+query TI
+SELECT arrow_typeof(to_timestamp(0.125)), arrow_cast(to_timestamp(0.125), 'Int64');
+----
+Timestamp(µs) 125000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-0.125)), arrow_cast(to_timestamp(-0.125), 'Int64');
+----
+Timestamp(µs) -125000
+
+query TI
+SELECT arrow_typeof(to_timestamp(4.76837158203125e-07)), arrow_cast(to_timestamp(4.76837158203125e-07), 'Int64');
+----
+Timestamp(µs) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(µs) 1123456
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(µs) -1123456
+
+query TI
+SELECT arrow_typeof(to_timestamp('2020-01-01T00:00:01.123456789')), arrow_cast(to_timestamp('2020-01-01T00:00:01.123456789'), 'Int64');
+----
+Timestamp(µs) 1577836801123456
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.5')), arrow_cast(to_timestamp('1969-12-31T23:59:59.5'), 'Int64');
+----
+Timestamp(µs) -500000
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.9999995')), arrow_cast(to_timestamp('1969-12-31T23:59:59.9999995'), 'Int64');
+----
+Timestamp(µs) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp('9999-12-31')), arrow_cast(to_timestamp('9999-12-31'), 'Int64');
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(to_timestamp('0001-01-01')), arrow_cast(to_timestamp('0001-01-01'), 'Int64');
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(to_timestamp('2262-04-11T23:47:16.854775807')), arrow_cast(to_timestamp('2262-04-11T23:47:16.854775807'), 'Int64');
+----
+Timestamp(µs) 9223372036854775
+
+query TI
+SELECT arrow_typeof(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f')), arrow_cast(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f'), 'Int64');
+----
+Timestamp(µs) 253370862245123456
+
+query TI
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)')), 'Int64');
+----
+Timestamp(µs) 946684800123456
+
+query TI
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)')), 'Int64');
+----
+Timestamp(µs) 253402214401000000
+
+query TT
+SELECT arrow_typeof(to_timestamp(NULL)), arrow_cast(to_timestamp(NULL), 'Utf8');
+----
+Timestamp(µs) NULL
+
+query TT
+SELECT arrow_typeof(to_timestamp(CAST(NULL AS VARCHAR))) AS a, arrow_typeof(to_timestamp(CAST(NULL AS DOUBLE))) AS b;
+----
+Timestamp(µs) Timestamp(µs)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms
+query TI
+SELECT arrow_typeof(to_timestamp(1700000000)), arrow_cast(to_timestamp(1700000000), 'Int64');
+----
+Timestamp(ms) 1700000000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1)), arrow_cast(to_timestamp(-1), 'Int64');
+----
+Timestamp(ms) -1000
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(7 AS INT))), arrow_cast(to_timestamp(CAST(7 AS INT)), 'Int64');
+----
+Timestamp(ms) 7000
+
+query TI
+SELECT arrow_typeof(to_timestamp(9223372036)), arrow_cast(to_timestamp(9223372036), 'Int64');
+----
+Timestamp(ms) 9223372036000
+
+query TI
+SELECT arrow_typeof(to_timestamp(9223372037)), arrow_cast(to_timestamp(9223372037), 'Int64');
+----
+Timestamp(ms) 9223372037000
+
+query TI
+SELECT arrow_typeof(to_timestamp(1.5)), arrow_cast(to_timestamp(1.5), 'Int64');
+----
+Timestamp(ms) 1500
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1.5)), arrow_cast(to_timestamp(-1.5), 'Int64');
+----
+Timestamp(ms) -1500
+
+query TI
+SELECT arrow_typeof(to_timestamp(0.125)), arrow_cast(to_timestamp(0.125), 'Int64');
+----
+Timestamp(ms) 125
+
+query TI
+SELECT arrow_typeof(to_timestamp(-0.125)), arrow_cast(to_timestamp(-0.125), 'Int64');
+----
+Timestamp(ms) -125
+
+query TI
+SELECT arrow_typeof(to_timestamp(4.76837158203125e-07)), arrow_cast(to_timestamp(4.76837158203125e-07), 'Int64');
+----
+Timestamp(ms) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(ms) 1123
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(ms) -1123
+
+query TI
+SELECT arrow_typeof(to_timestamp('2020-01-01T00:00:01.123456789')), arrow_cast(to_timestamp('2020-01-01T00:00:01.123456789'), 'Int64');
+----
+Timestamp(ms) 1577836801123
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.5')), arrow_cast(to_timestamp('1969-12-31T23:59:59.5'), 'Int64');
+----
+Timestamp(ms) -500
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.9999995')), arrow_cast(to_timestamp('1969-12-31T23:59:59.9999995'), 'Int64');
+----
+Timestamp(ms) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp('9999-12-31')), arrow_cast(to_timestamp('9999-12-31'), 'Int64');
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(to_timestamp('0001-01-01')), arrow_cast(to_timestamp('0001-01-01'), 'Int64');
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(to_timestamp('2262-04-11T23:47:16.854775807')), arrow_cast(to_timestamp('2262-04-11T23:47:16.854775807'), 'Int64');
+----
+Timestamp(ms) 9223372036854
+
+query TI
+SELECT arrow_typeof(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f')), arrow_cast(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f'), 'Int64');
+----
+Timestamp(ms) 253370862245123
+
+query TI
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)')), 'Int64');
+----
+Timestamp(ms) 946684800123
+
+query TI
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)')), 'Int64');
+----
+Timestamp(ms) 253402214401000
+
+query TT
+SELECT arrow_typeof(to_timestamp(NULL)), arrow_cast(to_timestamp(NULL), 'Utf8');
+----
+Timestamp(ms) NULL
+
+query TT
+SELECT arrow_typeof(to_timestamp(CAST(NULL AS VARCHAR))) AS a, arrow_typeof(to_timestamp(CAST(NULL AS DOUBLE))) AS b;
+----
+Timestamp(ms) Timestamp(ms)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s
+query TI
+SELECT arrow_typeof(to_timestamp(1700000000)), arrow_cast(to_timestamp(1700000000), 'Int64');
+----
+Timestamp(s) 1700000000
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1)), arrow_cast(to_timestamp(-1), 'Int64');
+----
+Timestamp(s) -1
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(7 AS INT))), arrow_cast(to_timestamp(CAST(7 AS INT)), 'Int64');
+----
+Timestamp(s) 7
+
+query TI
+SELECT arrow_typeof(to_timestamp(9223372036)), arrow_cast(to_timestamp(9223372036), 'Int64');
+----
+Timestamp(s) 9223372036
+
+query TI
+SELECT arrow_typeof(to_timestamp(9223372037)), arrow_cast(to_timestamp(9223372037), 'Int64');
+----
+Timestamp(s) 9223372037
+
+query TI
+SELECT arrow_typeof(to_timestamp(1.5)), arrow_cast(to_timestamp(1.5), 'Int64');
+----
+Timestamp(s) 1
+
+query TI
+SELECT arrow_typeof(to_timestamp(-1.5)), arrow_cast(to_timestamp(-1.5), 'Int64');
+----
+Timestamp(s) -1
+
+query TI
+SELECT arrow_typeof(to_timestamp(0.125)), arrow_cast(to_timestamp(0.125), 'Int64');
+----
+Timestamp(s) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp(-0.125)), arrow_cast(to_timestamp(-0.125), 'Int64');
+----
+Timestamp(s) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp(4.76837158203125e-07)), arrow_cast(to_timestamp(4.76837158203125e-07), 'Int64');
+----
+Timestamp(s) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(s) 1
+
+query TI
+SELECT arrow_typeof(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9)))), arrow_cast(to_timestamp(CAST(-1.123456789 AS DECIMAL(20,9))), 'Int64');
+----
+Timestamp(s) -1
+
+query TI
+SELECT arrow_typeof(to_timestamp('2020-01-01T00:00:01.123456789')), arrow_cast(to_timestamp('2020-01-01T00:00:01.123456789'), 'Int64');
+----
+Timestamp(s) 1577836801
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.5')), arrow_cast(to_timestamp('1969-12-31T23:59:59.5'), 'Int64');
+----
+Timestamp(s) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp('1969-12-31T23:59:59.9999995')), arrow_cast(to_timestamp('1969-12-31T23:59:59.9999995'), 'Int64');
+----
+Timestamp(s) 0
+
+query TI
+SELECT arrow_typeof(to_timestamp('9999-12-31')), arrow_cast(to_timestamp('9999-12-31'), 'Int64');
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(to_timestamp('0001-01-01')), arrow_cast(to_timestamp('0001-01-01'), 'Int64');
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(to_timestamp('2262-04-11T23:47:16.854775807')), arrow_cast(to_timestamp('2262-04-11T23:47:16.854775807'), 'Int64');
+----
+Timestamp(s) 9223372036
+
+query TI
+SELECT arrow_typeof(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f')), arrow_cast(to_timestamp('01/02/9999 03:04:05.123456789', '%m/%d/%Y %H:%M:%S%.f'), 'Int64');
+----
+Timestamp(s) 253370862245
+
+query TI
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '2000-01-01 00:00:00.123456789', 'Timestamp(ns)')), 'Int64');
+----
+Timestamp(s) 946684800
+
+query TI
+SELECT arrow_typeof(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)'))), arrow_cast(to_timestamp(arrow_cast(TIMESTAMP '9999-12-31 00:00:01', 'Timestamp(s)')), 'Int64');
+----
+Timestamp(s) 253402214401
+
+query TT
+SELECT arrow_typeof(to_timestamp(NULL)), arrow_cast(to_timestamp(NULL), 'Utf8');
+----
+Timestamp(s) NULL
+
+query TT
+SELECT arrow_typeof(to_timestamp(CAST(NULL AS VARCHAR))) AS a, arrow_typeof(to_timestamp(CAST(NULL AS DOUBLE))) AS b;
+----
+Timestamp(s) Timestamp(s)
+
+# the suffixed functions never read the setting
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+query TTTTT
+SELECT arrow_typeof(to_timestamp_seconds('2000-01-01')), arrow_typeof(to_timestamp_millis('2000-01-01')), arrow_typeof(to_timestamp_micros('2000-01-01')), arrow_typeof(to_timestamp_nanos('2000-01-01')), arrow_typeof(to_timestamp_micros(1))
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(µs)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+query TTTTT
+SELECT arrow_typeof(to_timestamp_seconds('2000-01-01')), arrow_typeof(to_timestamp_millis('2000-01-01')), arrow_typeof(to_timestamp_micros('2000-01-01')), arrow_typeof(to_timestamp_nanos('2000-01-01')), arrow_typeof(to_timestamp_micros(1))
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(µs)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+query TTTTT
+SELECT arrow_typeof(to_timestamp_seconds('2000-01-01')), arrow_typeof(to_timestamp_millis('2000-01-01')), arrow_typeof(to_timestamp_micros('2000-01-01')), arrow_typeof(to_timestamp_nanos('2000-01-01')), arrow_typeof(to_timestamp_micros(1))
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(µs)
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+query TTTTT
+SELECT arrow_typeof(to_timestamp_seconds('2000-01-01')), arrow_typeof(to_timestamp_millis('2000-01-01')), arrow_typeof(to_timestamp_micros('2000-01-01')), arrow_typeof(to_timestamp_nanos('2000-01-01')), arrow_typeof(to_timestamp_micros(1))
+----
+Timestamp(s) Timestamp(ms) Timestamp(µs) Timestamp(ns) Timestamp(µs)
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+##########
+## date_trunc, date_part, date_bin, to_char, to_local_time: a string, a date or NULL
+## is read in the unit of the setting; a typed timestamp keeps its own unit
+##########
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# with ns
+query error Cannot cast Date32|exceeds the representable
+SELECT arrow_typeof(date_trunc('day', DATE '9999-12-31')), arrow_cast(date_trunc('day', DATE '9999-12-31'), 'Int64');
+
+query error Cannot cast Date32|exceeds the representable
+SELECT arrow_typeof(date_trunc('day', DATE '0001-01-01')), arrow_cast(date_trunc('day', DATE '0001-01-01'), 'Int64');
+
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '2024-11-03')), arrow_cast(date_trunc('day', DATE '2024-11-03'), 'Int64');
+----
+Timestamp(ns) 1730592000000000000
+
+query TI
+SELECT arrow_typeof(date_trunc('year', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('year', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ns) 1577836800000000000
+
+query TI
+SELECT arrow_typeof(date_trunc('day', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('day', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ns) 1592179200000000000
+
+query TI
+SELECT arrow_typeof(date_trunc('hour', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('hour', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ns) 1592222400000000000
+
+query TI
+SELECT arrow_typeof(date_trunc('second', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('second', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ns) 1592224496000000000
+
+query I
+SELECT arrow_cast(date_trunc('millisecond', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+1592224496789000000
+
 query T
-SELECT arrow_typeof(date_trunc('day', DATE '2000-01-01'));
+SELECT arrow_typeof(date_trunc('day', NULL));
 ----
 Timestamp(ns)
+
+query TTT
+SELECT arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(µs, "UTC")
+
+query error Overflow|nanoseconds|exceeds
+SELECT date_part('year', '9999-12-31');
+
+query I
+SELECT date_part('year', DATE '9999-12-31');
+----
+9999
+
+query error Overflow|nanoseconds|exceeds
+SELECT date_part('year', '0001-01-01');
+
+query I
+SELECT date_part('year', DATE '0001-01-01');
+----
+1
+
+query I
+SELECT date_part('microsecond', '2020-06-15T12:34:56.789012345');
+----
+56789012
+
+query I
+SELECT date_part('year', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'));
+----
+2000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789')), arrow_cast(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789'), 'Int64');
+----
+Timestamp(ns) 1592179200000000000
+
+query error Cannot cast Date32|exceeds the representable
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', DATE '9999-12-31')), arrow_cast(date_bin(INTERVAL '1 day', DATE '9999-12-31'), 'Int64');
+
+query error Overflow|nanoseconds|exceeds
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12')), arrow_cast(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12'), 'Int64');
+
+query T
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', NULL));
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00')), arrow_cast(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00'), 'Int64');
+----
+Timestamp(ns) 1592224200000000000
+
+query TTT
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(s)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(ns)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(ns, "UTC")
+
+query error Overflow|nanoseconds|exceeds
+SELECT to_char('9999-12-31T10:11:12', '%Y-%m-%d %H:%M:%S');
+
+query T
+SELECT to_char(DATE '9999-12-31', '%Y-%m-%d');
+----
+9999-12-31
+
+query error Overflow|nanoseconds|exceeds
+SELECT to_char('0001-01-01T10:11:12', '%Y-%m-%d %H:%M:%S');
+
+query T
+SELECT to_char(DATE '0001-01-01', '%Y-%m-%d');
+----
+0001-01-01
+
+query T
+SELECT to_char('2020-06-15T12:34:56', '%Y-%m-%dT%H:%M:%S%z');
+----
+2020-06-15T12:34:56+0000
+
+query T
+SELECT to_char(arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'), '%Y-%m-%d %H:%M:%S');
+----
+2000-01-02 03:04:05
+
+query T
+SELECT to_char(NULL, '%Y-%m-%d');
+----
+NULL
+
+query T
+SELECT arrow_typeof(to_char('2020-06-15T12:34:56', '%Y'));
+----
+Utf8
+
+query T
+SELECT arrow_typeof(to_local_time(NULL));
+----
+Timestamp(ns)
+
+query TI
+SELECT arrow_typeof(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))'))), arrow_cast(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))')), 'Int64');
+----
+Timestamp(µs) 946684800000000
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# with us
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '9999-12-31')), arrow_cast(date_trunc('day', DATE '9999-12-31'), 'Int64');
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '0001-01-01')), arrow_cast(date_trunc('day', DATE '0001-01-01'), 'Int64');
+----
+Timestamp(µs) -62135596800000000
+
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '2024-11-03')), arrow_cast(date_trunc('day', DATE '2024-11-03'), 'Int64');
+----
+Timestamp(µs) 1730592000000000
+
+query TI
+SELECT arrow_typeof(date_trunc('year', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('year', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(µs) 1577836800000000
+
+query TI
+SELECT arrow_typeof(date_trunc('day', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('day', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(µs) 1592179200000000
+
+query TI
+SELECT arrow_typeof(date_trunc('hour', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('hour', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(µs) 1592222400000000
+
+query TI
+SELECT arrow_typeof(date_trunc('second', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('second', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(µs) 1592224496000000
+
+query I
+SELECT arrow_cast(date_trunc('millisecond', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+1592224496789000
+
+query T
+SELECT arrow_typeof(date_trunc('day', NULL));
+----
+Timestamp(µs)
+
+query TTT
+SELECT arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(µs, "UTC")
+
+query I
+SELECT date_part('year', '9999-12-31');
+----
+9999
+
+query I
+SELECT date_part('year', DATE '9999-12-31');
+----
+9999
+
+query I
+SELECT date_part('year', '0001-01-01');
+----
+1
+
+query I
+SELECT date_part('year', DATE '0001-01-01');
+----
+1
+
+query I
+SELECT date_part('microsecond', '2020-06-15T12:34:56.789012345');
+----
+56789012
+
+query I
+SELECT date_part('year', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'));
+----
+2000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789')), arrow_cast(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789'), 'Int64');
+----
+Timestamp(µs) 1592179200000000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', DATE '9999-12-31')), arrow_cast(date_bin(INTERVAL '1 day', DATE '9999-12-31'), 'Int64');
+----
+Timestamp(µs) 253402214400000000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12')), arrow_cast(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12'), 'Int64');
+----
+Timestamp(µs) 253402250400000000
+
+query T
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', NULL));
+----
+Timestamp(µs)
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00')), arrow_cast(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00'), 'Int64');
+----
+Timestamp(µs) 1592224200000000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', TIMESTAMP '9999-12-31 10:11:12', TIMESTAMP '1970-01-01')), arrow_cast(date_bin(INTERVAL '1 day', TIMESTAMP '9999-12-31 10:11:12', TIMESTAMP '1970-01-01'), 'Int64');
+----
+Timestamp(µs) 253402214400000000
+
+query TTT
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(s)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(ns)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(ns, "UTC")
+
+query T
+SELECT to_char('9999-12-31T10:11:12', '%Y-%m-%d %H:%M:%S');
+----
+9999-12-31 10:11:12
+
+query T
+SELECT to_char(DATE '9999-12-31', '%Y-%m-%d');
+----
+9999-12-31
+
+query T
+SELECT to_char('0001-01-01T10:11:12', '%Y-%m-%d %H:%M:%S');
+----
+0001-01-01 10:11:12
+
+query T
+SELECT to_char(DATE '0001-01-01', '%Y-%m-%d');
+----
+0001-01-01
+
+query T
+SELECT to_char('2020-06-15T12:34:56', '%Y-%m-%dT%H:%M:%S%z');
+----
+2020-06-15T12:34:56+0000
+
+query T
+SELECT to_char(arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'), '%Y-%m-%d %H:%M:%S');
+----
+2000-01-02 03:04:05
+
+query T
+SELECT to_char(NULL, '%Y-%m-%d');
+----
+NULL
+
+query T
+SELECT arrow_typeof(to_char('2020-06-15T12:34:56', '%Y'));
+----
+Utf8
+
+query T
+SELECT arrow_typeof(to_local_time(NULL));
+----
+Timestamp(µs)
+
+query TI
+SELECT arrow_typeof(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))'))), arrow_cast(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))')), 'Int64');
+----
+Timestamp(µs) 946684800000000
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# with ms
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '9999-12-31')), arrow_cast(date_trunc('day', DATE '9999-12-31'), 'Int64');
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '0001-01-01')), arrow_cast(date_trunc('day', DATE '0001-01-01'), 'Int64');
+----
+Timestamp(ms) -62135596800000
+
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '2024-11-03')), arrow_cast(date_trunc('day', DATE '2024-11-03'), 'Int64');
+----
+Timestamp(ms) 1730592000000
+
+query TI
+SELECT arrow_typeof(date_trunc('year', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('year', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ms) 1577836800000
+
+query TI
+SELECT arrow_typeof(date_trunc('day', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('day', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ms) 1592179200000
+
+query TI
+SELECT arrow_typeof(date_trunc('hour', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('hour', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ms) 1592222400000
+
+query TI
+SELECT arrow_typeof(date_trunc('second', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('second', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(ms) 1592224496000
+
+query I
+SELECT arrow_cast(date_trunc('millisecond', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+1592224496789
+
+query T
+SELECT arrow_typeof(date_trunc('day', NULL));
+----
+Timestamp(ms)
+
+query TTT
+SELECT arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(µs, "UTC")
+
+query I
+SELECT date_part('year', '9999-12-31');
+----
+9999
+
+query I
+SELECT date_part('year', DATE '9999-12-31');
+----
+9999
+
+query I
+SELECT date_part('year', '0001-01-01');
+----
+1
+
+query I
+SELECT date_part('year', DATE '0001-01-01');
+----
+1
+
+query I
+SELECT date_part('microsecond', '2020-06-15T12:34:56.789012345');
+----
+56789000
+
+query I
+SELECT date_part('year', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'));
+----
+2000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789')), arrow_cast(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789'), 'Int64');
+----
+Timestamp(ms) 1592179200000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', DATE '9999-12-31')), arrow_cast(date_bin(INTERVAL '1 day', DATE '9999-12-31'), 'Int64');
+----
+Timestamp(ms) 253402214400000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12')), arrow_cast(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12'), 'Int64');
+----
+Timestamp(ms) 253402250400000
+
+query T
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', NULL));
+----
+Timestamp(ms)
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00')), arrow_cast(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00'), 'Int64');
+----
+Timestamp(ms) 1592224200000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', TIMESTAMP '9999-12-31 10:11:12', TIMESTAMP '1970-01-01')), arrow_cast(date_bin(INTERVAL '1 day', TIMESTAMP '9999-12-31 10:11:12', TIMESTAMP '1970-01-01'), 'Int64');
+----
+Timestamp(ms) 253402214400000
+
+query TTT
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(s)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(ns)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(ns, "UTC")
+
+query T
+SELECT to_char('9999-12-31T10:11:12', '%Y-%m-%d %H:%M:%S');
+----
+9999-12-31 10:11:12
+
+query T
+SELECT to_char(DATE '9999-12-31', '%Y-%m-%d');
+----
+9999-12-31
+
+query T
+SELECT to_char('0001-01-01T10:11:12', '%Y-%m-%d %H:%M:%S');
+----
+0001-01-01 10:11:12
+
+query T
+SELECT to_char(DATE '0001-01-01', '%Y-%m-%d');
+----
+0001-01-01
+
+query T
+SELECT to_char('2020-06-15T12:34:56', '%Y-%m-%dT%H:%M:%S%z');
+----
+2020-06-15T12:34:56+0000
+
+query T
+SELECT to_char(arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'), '%Y-%m-%d %H:%M:%S');
+----
+2000-01-02 03:04:05
+
+query T
+SELECT to_char(NULL, '%Y-%m-%d');
+----
+NULL
+
+query T
+SELECT arrow_typeof(to_char('2020-06-15T12:34:56', '%Y'));
+----
+Utf8
+
+query T
+SELECT arrow_typeof(to_local_time(NULL));
+----
+Timestamp(ms)
+
+query TI
+SELECT arrow_typeof(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))'))), arrow_cast(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))')), 'Int64');
+----
+Timestamp(µs) 946684800000000
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# with s
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '9999-12-31')), arrow_cast(date_trunc('day', DATE '9999-12-31'), 'Int64');
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '0001-01-01')), arrow_cast(date_trunc('day', DATE '0001-01-01'), 'Int64');
+----
+Timestamp(s) -62135596800
+
+query TI
+SELECT arrow_typeof(date_trunc('day', DATE '2024-11-03')), arrow_cast(date_trunc('day', DATE '2024-11-03'), 'Int64');
+----
+Timestamp(s) 1730592000
+
+query TI
+SELECT arrow_typeof(date_trunc('year', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('year', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(s) 1577836800
+
+query TI
+SELECT arrow_typeof(date_trunc('day', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('day', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(s) 1592179200
+
+query TI
+SELECT arrow_typeof(date_trunc('hour', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('hour', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(s) 1592222400
+
+query TI
+SELECT arrow_typeof(date_trunc('second', '2020-06-15T12:34:56.789012345')), arrow_cast(date_trunc('second', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+Timestamp(s) 1592224496
+
+query I
+SELECT arrow_cast(date_trunc('millisecond', '2020-06-15T12:34:56.789012345'), 'Int64');
+----
+1592224496
+
+query T
+SELECT arrow_typeof(date_trunc('day', NULL));
+----
+Timestamp(s)
+
+query TTT
+SELECT arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'))), arrow_typeof(date_trunc('day', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(µs, "UTC")
+
+query I
+SELECT date_part('year', '9999-12-31');
+----
+9999
+
+query I
+SELECT date_part('year', DATE '9999-12-31');
+----
+9999
+
+query I
+SELECT date_part('year', '0001-01-01');
+----
+1
+
+query I
+SELECT date_part('year', DATE '0001-01-01');
+----
+1
+
+query I
+SELECT date_part('microsecond', '2020-06-15T12:34:56.789012345');
+----
+56000000
+
+query I
+SELECT date_part('year', arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(s)'));
+----
+2000
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789')), arrow_cast(date_bin(INTERVAL '1 day', '2020-06-15T12:34:56.789'), 'Int64');
+----
+Timestamp(s) 1592179200
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', DATE '9999-12-31')), arrow_cast(date_bin(INTERVAL '1 day', DATE '9999-12-31'), 'Int64');
+----
+Timestamp(s) 253402214400
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12')), arrow_cast(date_bin(INTERVAL '1 hour', '9999-12-31T10:11:12'), 'Int64');
+----
+Timestamp(s) 253402250400
+
+query T
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', NULL));
+----
+Timestamp(s)
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00')), arrow_cast(date_bin(INTERVAL '1 hour', TIMESTAMP '2020-06-15 12:34:56', TIMESTAMP '2020-01-01 00:30:00'), 'Int64');
+----
+Timestamp(s) 1592224200
+
+query TI
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', TIMESTAMP '9999-12-31 10:11:12', TIMESTAMP '1970-01-01')), arrow_cast(date_bin(INTERVAL '1 day', TIMESTAMP '9999-12-31 10:11:12', TIMESTAMP '1970-01-01'), 'Int64');
+----
+Timestamp(s) 253402214400
+
+query TTT
+SELECT arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(s)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(ns)'))), arrow_typeof(date_bin(INTERVAL '1 day', arrow_cast(TIMESTAMP '2000-01-01 12:00:00', 'Timestamp(µs, Some("UTC"))')))
+----
+Timestamp(s) Timestamp(ns) Timestamp(ns, "UTC")
+
+query T
+SELECT to_char('9999-12-31T10:11:12', '%Y-%m-%d %H:%M:%S');
+----
+9999-12-31 10:11:12
+
+query T
+SELECT to_char(DATE '9999-12-31', '%Y-%m-%d');
+----
+9999-12-31
+
+query T
+SELECT to_char('0001-01-01T10:11:12', '%Y-%m-%d %H:%M:%S');
+----
+0001-01-01 10:11:12
+
+query T
+SELECT to_char(DATE '0001-01-01', '%Y-%m-%d');
+----
+0001-01-01
+
+query T
+SELECT to_char('2020-06-15T12:34:56', '%Y-%m-%dT%H:%M:%S%z');
+----
+2020-06-15T12:34:56+0000
+
+query T
+SELECT to_char(arrow_cast(TIMESTAMP '2000-01-02 03:04:05', 'Timestamp(ns)'), '%Y-%m-%d %H:%M:%S');
+----
+2000-01-02 03:04:05
+
+query T
+SELECT to_char(NULL, '%Y-%m-%d');
+----
+NULL
+
+query T
+SELECT arrow_typeof(to_char('2020-06-15T12:34:56', '%Y'));
+----
+Utf8
+
+query T
+SELECT arrow_typeof(to_local_time(NULL));
+----
+Timestamp(s)
+
+query TI
+SELECT arrow_typeof(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))'))), arrow_cast(to_local_time(arrow_cast(TIMESTAMP '2000-01-01 00:00:00', 'Timestamp(µs, Some("UTC"))')), 'Int64');
+----
+Timestamp(µs) 946684800000000
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+CREATE TABLE p2_dates AS SELECT * FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02'), (DATE '9999-12-31'), (DATE '0001-01-01'), (CAST(NULL AS DATE))) AS t(d);
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ns';
+
+# date_trunc of a date column compared with a literal, with ns
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('month', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+2024-01-02
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('year', d) > TIMESTAMP '2024-01-01' ORDER BY d;
+----
+9999-12-31
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'us';
+
+# date_trunc of a date column compared with a literal, with us
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('month', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+2024-01-02
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('year', d) > TIMESTAMP '2024-01-01' ORDER BY d;
+----
+9999-12-31
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '9999-12-31' ORDER BY d;
+----
+9999-12-31
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '0001-01-01' ORDER BY d;
+----
+0001-01-01
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 'ms';
+
+# date_trunc of a date column compared with a literal, with ms
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('month', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+2024-01-02
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('year', d) > TIMESTAMP '2024-01-01' ORDER BY d;
+----
+9999-12-31
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '9999-12-31' ORDER BY d;
+----
+9999-12-31
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '0001-01-01' ORDER BY d;
+----
+0001-01-01
+
+statement ok
+SET datafusion.execution.default_timestamp_unit = 's';
+
+# date_trunc of a date column compared with a literal, with s
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('month', d) = TIMESTAMP '2024-01-01' ORDER BY d;
+----
+2024-01-01
+2024-01-02
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('year', d) > TIMESTAMP '2024-01-01' ORDER BY d;
+----
+9999-12-31
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '9999-12-31' ORDER BY d;
+----
+9999-12-31
+
+query D
+SELECT d FROM p2_dates WHERE date_trunc('day', d) = TIMESTAMP '0001-01-01' ORDER BY d;
+----
+0001-01-01
+
+statement ok
+RESET datafusion.execution.default_timestamp_unit;
+
+statement ok
+DROP TABLE p2_dates;
+
 
 ##########
 ## Types in DDL

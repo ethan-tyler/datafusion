@@ -2324,3 +2324,157 @@ async fn test_extension_metadata_preserve_in_uncorrelated_scalar_subquery() -> R
     assert!(!batches.is_empty());
     Ok(())
 }
+
+/// The options a refresh is tested with, and the value each is set to
+const REFRESH_SETTINGS: [(&str, &str); 2] = [
+    ("datafusion.execution.default_timestamp_unit", "us"),
+    ("datafusion.execution.time_zone", "+05:30"),
+];
+
+/// A built-in function that depends on configuration options, found by its name and by an
+/// alias, and what it gives for a probe query without and with each option set
+struct RefreshCase {
+    canonical: &'static str,
+    alias: &'static str,
+    /// The arguments of a call that tells a function named `canonical` or `alias` that is
+    /// the custom one, from the built-in (see `custom_udf`)
+    custom_args: &'static str,
+    /// The arguments of the probe, `arrow_typeof(<name>(<probe_args>))`
+    probe_args: &'static str,
+    /// The probe with the default configuration; `None` is an error
+    before: Option<&'static str>,
+    /// The probe with an option of `REFRESH_SETTINGS` set, for those that change it
+    after: Vec<(&'static str, Option<&'static str>)>,
+}
+
+fn refresh_cases() -> Vec<RefreshCase> {
+    let [unit, time_zone] = REFRESH_SETTINGS.map(|(variable, _)| variable);
+    vec![
+        RefreshCase {
+            canonical: "date_trunc",
+            alias: "datetrunc",
+            custom_args: "'day', 'x'",
+            probe_args: "'day', DATE '9999-12-31'",
+            before: None,
+            after: vec![(unit, Some("Timestamp(µs)"))],
+        },
+        RefreshCase {
+            canonical: "now",
+            alias: "current_timestamp",
+            custom_args: "",
+            probe_args: "",
+            before: Some("Timestamp(ns)"),
+            after: vec![
+                (unit, Some("Timestamp(µs)")),
+                (time_zone, Some("Timestamp(ns, \"+05:30\")")),
+            ],
+        },
+    ]
+}
+
+/// A function named `name` with `args` string arguments that returns `custom`
+fn custom_udf(name: &str, custom_args: &str) -> ScalarUDF {
+    let arity = if custom_args.is_empty() {
+        0
+    } else {
+        custom_args.split(',').count()
+    };
+    create_udf(
+        name,
+        vec![DataType::Utf8; arity],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::from("custom")))),
+    )
+}
+
+async fn first_value(ctx: &SessionContext, sql: &str) -> Result<String> {
+    let batches = ctx.sql(sql).await?.collect().await?;
+    Ok(ScalarValue::try_from_array(batches[0].column(0), 0)?.to_string())
+}
+
+/// Checks both names of `case`: the one `overridden`, if any, still gives `custom`; the
+/// other is the built-in and gives `expected` for the probe. Pushes what differs to
+/// `mismatches`.
+async fn check_refresh(
+    ctx: &SessionContext,
+    case: &RefreshCase,
+    overridden: Option<&str>,
+    expected: Option<&str>,
+    context: &str,
+    mismatches: &mut Vec<String>,
+) {
+    for name in [case.canonical, case.alias] {
+        let (actual, expected) = if overridden == Some(name) {
+            let call = format!("SELECT {name}({})", case.custom_args);
+            (first_value(ctx, &call).await.ok(), Some("custom"))
+        } else {
+            let probe = format!("SELECT arrow_typeof({name}({}))", case.probe_args);
+            (first_value(ctx, &probe).await.ok(), expected)
+        };
+        if actual.as_deref() != expected {
+            mismatches.push(format!(
+                "{name}, {context}: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+}
+
+/// `SET` and `RESET` of an option refresh the functions that depend on it. The refresh
+/// must replace only the registry names that still hold the built-in it refreshes: a
+/// function a user registered over the canonical name or over an alias survives, and the
+/// other name of the built-in is refreshed.
+async fn refresh_keeps_overrides(
+    overridden: impl Fn(&RefreshCase) -> Option<&'static str>,
+) -> Result<()> {
+    let mut mismatches = vec![];
+    for case in refresh_cases() {
+        let overridden = overridden(&case);
+        for (variable, value) in REFRESH_SETTINGS {
+            let ctx = SessionContext::new();
+            if let Some(name) = overridden {
+                ctx.register_udf(custom_udf(name, case.custom_args));
+            }
+            // Only the options the function depends on change what it gives
+            let before = case.before;
+            let after = case
+                .after
+                .iter()
+                .find(|(changing, _)| *changing == variable)
+                .map_or(before, |(_, after)| *after);
+
+            let (ctx, case) = (&ctx, &case);
+            check_refresh(ctx, case, overridden, before, "initially", &mut mismatches)
+                .await;
+            for round in ["first", "second"] {
+                ctx.sql(&format!("SET {variable} = '{value}'")).await?;
+                let context = format!("after SET {variable}, {round}");
+                check_refresh(ctx, case, overridden, after, &context, &mut mismatches)
+                    .await;
+                ctx.sql(&format!("RESET {variable}")).await?;
+                let context = format!("after RESET {variable}, {round}");
+                check_refresh(ctx, case, overridden, before, &context, &mut mismatches)
+                    .await;
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_refresh_keeps_a_function_registered_over_the_canonical_name() -> Result<()>
+{
+    refresh_keeps_overrides(|case| Some(case.canonical)).await
+}
+
+#[tokio::test]
+async fn config_refresh_keeps_a_function_registered_over_an_alias() -> Result<()> {
+    refresh_keeps_overrides(|case| Some(case.alias)).await
+}
+
+#[tokio::test]
+async fn config_refresh_updates_every_name_of_a_function_without_an_override()
+-> Result<()> {
+    refresh_keeps_overrides(|_| None).await
+}

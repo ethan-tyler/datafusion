@@ -2782,6 +2782,8 @@ Returns the current timestamp in the system configured timezone (None by default
 
 The `now()` return value is determined at query time and will return the same timestamp, no matter when in the query plan the function executes.
 
+The unit of the result is set by `datafusion.execution.default_timestamp_unit` (nanoseconds by default); the query start time is truncated to that unit.
+
 ```sql
 now()
 ```
@@ -3038,7 +3040,9 @@ Strings that parse without a time zone are treated as if they are in the
 session time zone, or UTC if no session time zone is set.
 Integers, unsigned integers, and doubles are interpreted as seconds since the unix epoch (`1970-01-01T00:00:00Z`).
 
-Note: `to_timestamp` returns `Timestamp(ns, TimeZone)` where the time zone is the session time zone. The supported range
+Note: `to_timestamp` returns `Timestamp(ns, TimeZone)` where the time zone is the session time zone, and the unit
+is nanoseconds unless `datafusion.execution.default_timestamp_unit` sets another one (`s`, `ms` or `us`), in which
+case the result is in that unit and digits finer than it are truncated. With nanoseconds, the supported range
 for integer input is between`-9223372037` and `9223372036`. Supported range for string input is between
 `1677-09-21T00:12:44.0` and `2262-04-11T23:47:16.0`. Please use `to_timestamp_seconds`
 for the input outside of supported bounds.

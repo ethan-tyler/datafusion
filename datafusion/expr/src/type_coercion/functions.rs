@@ -1209,6 +1209,17 @@ fn coerced_from<'a>(
             Timestamp(TimeUnit::Nanosecond, None),
             Null | Timestamp(_, None) | Date32 | Date64 | Utf8 | LargeUtf8 | Utf8View,
         ) => Some(type_into.clone()),
+        // A string, a date or NULL is read in any unit of a timestamp without a time
+        // zone, not only nanoseconds, so that a function with exact signatures per
+        // unit can choose the unit (`datafusion.execution.default_timestamp_unit`).
+        // A timestamp is not coerced to a coarser unit. A `Date64` counts milliseconds,
+        // so it does not go to seconds.
+        (Timestamp(TimeUnit::Millisecond | TimeUnit::Microsecond, None), Date64) => {
+            Some(type_into.clone())
+        }
+        (Timestamp(_, None), Null | Date32 | Utf8 | LargeUtf8 | Utf8View) => {
+            Some(type_into.clone())
+        }
         (Interval(_), Null | Utf8 | LargeUtf8 | Utf8View) => Some(type_into.clone()),
         // Any type can be coerced into strings
         (Utf8 | LargeUtf8 | Utf8View, _) => Some(type_into.clone()),
@@ -2551,5 +2562,45 @@ mod tests {
             err.to_string(),
             "expected a lambda at position 1 but received a value"
         );
+    }
+
+    #[test]
+    fn test_strings_dates_and_null_coerce_to_a_timestamp_of_any_unit() {
+        use TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+
+        for unit in [Second, Millisecond, Microsecond, Nanosecond] {
+            let timestamp = DataType::Timestamp(unit, None);
+            for from in [
+                DataType::Utf8,
+                DataType::LargeUtf8,
+                DataType::Utf8View,
+                DataType::Null,
+                DataType::Date32,
+            ] {
+                assert_eq!(
+                    coerced_from(&timestamp, &from),
+                    Some(timestamp.clone()),
+                    "{from} to {timestamp}"
+                );
+            }
+            // A `Date64` counts milliseconds, so it does not go to seconds
+            assert_eq!(
+                coerced_from(&timestamp, &DataType::Date64).is_some(),
+                unit != Second,
+                "Date64 to {timestamp}"
+            );
+        }
+
+        // Another timestamp is only widened to nanoseconds, as it always was
+        let nanos = DataType::Timestamp(Nanosecond, None);
+        let micros = DataType::Timestamp(Microsecond, None);
+        assert_eq!(coerced_from(&nanos, &micros), Some(nanos.clone()));
+        assert_eq!(coerced_from(&micros, &nanos), None);
+        assert_eq!(
+            coerced_from(&micros, &DataType::Timestamp(Second, None)),
+            None
+        );
+        // and a number is not a timestamp
+        assert_eq!(coerced_from(&micros, &DataType::Int64), None);
     }
 }

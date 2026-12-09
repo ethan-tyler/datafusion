@@ -3,8 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::datatypes::DataType::Timestamp;
-use arrow::datatypes::TimeUnit::Nanosecond;
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use std::sync::Arc;
 
 use datafusion_common::config::ConfigOptions;
@@ -22,6 +21,8 @@ use datafusion_macros::user_doc;
 Returns the current timestamp in the system configured timezone (None by default).
 
 The `now()` return value is determined at query time and will return the same timestamp, no matter when in the query plan the function executes.
+
+The unit of the result is set by `datafusion.execution.default_timestamp_unit` (nanoseconds by default); the query start time is truncated to that unit.
 "#,
     syntax_example = "now()",
     sql_example = r#"```sql
@@ -47,6 +48,7 @@ pub struct NowFunc {
     signature: Signature,
     aliases: Vec<String>,
     timezone: Option<Arc<str>>,
+    unit: TimeUnit,
 }
 
 impl Default for NowFunc {
@@ -65,6 +67,7 @@ impl NowFunc {
                 .time_zone
                 .as_ref()
                 .map(|tz| Arc::from(tz.as_str())),
+            unit: config.execution.default_timestamp_unit.into(),
         }
     }
 }
@@ -91,7 +94,7 @@ impl ScalarUDFImpl for NowFunc {
     fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
         Ok(Field::new(
             self.name(),
-            Timestamp(Nanosecond, self.timezone.clone()),
+            Timestamp(self.unit, self.timezone.clone()),
             false,
         )
         .into())
@@ -114,13 +117,24 @@ impl ScalarUDFImpl for NowFunc {
             return Ok(ExprSimplifyResult::Original(args));
         };
 
-        Ok(ExprSimplifyResult::Simplified(Expr::Literal(
-            ScalarValue::TimestampNanosecond(
-                now_ts.timestamp_nanos_opt(),
-                self.timezone.clone(),
-            ),
-            None,
-        )))
+        // Truncate to the unit; `timestamp_subsec_*` is never negative, so this
+        // floors, as a cast to the unit does.
+        let tz = self.timezone.clone();
+        let value = match self.unit {
+            TimeUnit::Second => {
+                ScalarValue::TimestampSecond(Some(now_ts.timestamp()), tz)
+            }
+            TimeUnit::Millisecond => {
+                ScalarValue::TimestampMillisecond(Some(now_ts.timestamp_millis()), tz)
+            }
+            TimeUnit::Microsecond => {
+                ScalarValue::TimestampMicrosecond(Some(now_ts.timestamp_micros()), tz)
+            }
+            TimeUnit::Nanosecond => {
+                ScalarValue::TimestampNanosecond(now_ts.timestamp_nanos_opt(), tz)
+            }
+        };
+        Ok(ExprSimplifyResult::Simplified(Expr::Literal(value, None)))
     }
 
     fn aliases(&self) -> &[String] {
@@ -129,5 +143,97 @@ impl ScalarUDFImpl for NowFunc {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datetime::common::config_with_unit;
+    use chrono::{TimeZone, Utc};
+
+    fn simplified(func: &NowFunc, info: &SimplifyContext) -> ScalarValue {
+        match func.simplify(vec![], info).unwrap() {
+            ExprSimplifyResult::Simplified(Expr::Literal(value, _)) => value,
+            _ => panic!("now() should simplify to a literal"),
+        }
+    }
+
+    #[test]
+    fn now_is_in_the_default_timestamp_unit() {
+        // 2023-11-14T22:13:20.987654321Z
+        let start = Utc.timestamp_opt(1_700_000_000, 987_654_321).unwrap();
+        let info = SimplifyContext::builder()
+            .with_query_execution_start_time(Some(start))
+            .build();
+        let tz: Option<Arc<str>> = None;
+
+        for (setting, data_type, value) in [
+            (
+                "ns",
+                Timestamp(TimeUnit::Nanosecond, None),
+                ScalarValue::TimestampNanosecond(Some(1_700_000_000_987_654_321), None),
+            ),
+            (
+                "us",
+                Timestamp(TimeUnit::Microsecond, None),
+                ScalarValue::TimestampMicrosecond(Some(1_700_000_000_987_654), None),
+            ),
+            (
+                "ms",
+                Timestamp(TimeUnit::Millisecond, None),
+                ScalarValue::TimestampMillisecond(Some(1_700_000_000_987), None),
+            ),
+            (
+                "s",
+                Timestamp(TimeUnit::Second, None),
+                ScalarValue::TimestampSecond(Some(1_700_000_000), tz),
+            ),
+        ] {
+            let func = NowFunc::new_with_config(&config_with_unit(setting));
+            let field = func
+                .return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &[],
+                    scalar_arguments: &[],
+                })
+                .unwrap();
+            assert_eq!(field.data_type(), &data_type, "{setting}");
+            // The value has the type of the field, and the start time is truncated
+            assert_eq!(simplified(&func, &info), value, "{setting}");
+        }
+    }
+
+    #[test]
+    fn now_follows_the_unit_and_time_zone_of_updated_config() {
+        let start = Utc.timestamp_opt(1_700_000_000, 987_654_321).unwrap();
+        let info = SimplifyContext::builder()
+            .with_query_execution_start_time(Some(start))
+            .build();
+
+        let mut config = config_with_unit("us");
+        config.execution.time_zone = Some("+05:30".parse().unwrap());
+        let updated = NowFunc::default().with_updated_config(&config).unwrap();
+        let field = updated
+            .return_field_from_args(ReturnFieldArgs {
+                arg_fields: &[],
+                scalar_arguments: &[],
+            })
+            .unwrap();
+        assert_eq!(
+            field.data_type(),
+            &Timestamp(TimeUnit::Microsecond, Some("+05:30".into()))
+        );
+        let ExprSimplifyResult::Simplified(Expr::Literal(value, _)) =
+            updated.simplify(vec![], &info).unwrap()
+        else {
+            panic!("now() should simplify to a literal");
+        };
+        assert_eq!(
+            value,
+            ScalarValue::TimestampMicrosecond(
+                Some(1_700_000_000_987_654),
+                Some("+05:30".into())
+            )
+        );
     }
 }

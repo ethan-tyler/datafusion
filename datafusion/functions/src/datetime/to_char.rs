@@ -8,17 +8,20 @@ use arrow::array::builder::StringBuilder;
 use arrow::array::cast::AsArray;
 use arrow::array::{Array, ArrayRef};
 use arrow::compute::cast;
-use arrow::datatypes::DataType;
 use arrow::datatypes::DataType::{
-    Date32, Date64, Duration, Time32, Time64, Timestamp, Utf8,
+    Date32, Date64, Duration, LargeUtf8, Time32, Time64, Timestamp, Utf8, Utf8View,
 };
 use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+use arrow::datatypes::{DataType, TimeUnit};
 use arrow::util::display::{ArrayFormatter, DurationFormat, FormatOptions};
-use datafusion_common::{Result, ScalarValue, exec_err, utils::take_function_args};
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::{
+    Result, ScalarValue, exec_err, plan_err, utils::take_function_args,
+};
 use datafusion_expr::TypeSignature::Exact;
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    TIMEZONE_WILDCARD, Volatility,
+    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TIMEZONE_WILDCARD, Volatility,
 };
 use datafusion_macros::user_doc;
 
@@ -50,6 +53,7 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
 pub struct ToCharFunc {
     signature: Signature,
     aliases: Vec<String>,
+    unit: TimeUnit,
 }
 
 impl Default for ToCharFunc {
@@ -60,8 +64,22 @@ impl Default for ToCharFunc {
 
 impl ToCharFunc {
     pub fn new() -> Self {
-        Self {
-            signature: Signature::one_of(
+        Self::new_with_config(&ConfigOptions::default())
+    }
+
+    /// A string is formatted as a timestamp of
+    /// `datafusion.execution.default_timestamp_unit`, in UTC; a date, a time, a
+    /// timestamp and a duration keep their type.
+    ///
+    /// With nanoseconds the signatures are the ones this function has always had,
+    /// where a string coerces to the first, a timestamp with the time zone `+00`
+    /// in nanoseconds. For another unit those signatures cannot be reordered, as
+    /// that would also coerce a timestamp of a finer unit to it, so the arguments
+    /// are coerced by [`ScalarUDFImpl::coerce_types`].
+    pub fn new_with_config(config: &ConfigOptions) -> Self {
+        let unit = config.execution.default_timestamp_unit.into();
+        let signature = if unit == Nanosecond {
+            Signature::one_of(
                 vec![
                     Exact(vec![Date32, Utf8]),
                     Exact(vec![Date64, Utf8]),
@@ -95,8 +113,14 @@ impl ToCharFunc {
                     Exact(vec![Duration(Second), Utf8]),
                 ],
                 Volatility::Immutable,
-            ),
+            )
+        } else {
+            Signature::user_defined(Volatility::Immutable)
+        };
+        Self {
+            signature,
             aliases: vec![String::from("date_format")],
+            unit,
         }
     }
 }
@@ -108,6 +132,34 @@ impl ScalarUDFImpl for ToCharFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// `None` when the setting is the one the function has, so that an unrelated
+    /// `SET` does not register it again over a function of the same name or alias
+    /// (`datetrunc`, `datepart`, `date_format`) that a user or crate replaced.
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let updated = Self::new_with_config(config);
+        (updated != *self).then(|| updated.into())
+    }
+
+    /// Only used when the unit is not nanoseconds, see [`ToCharFunc::new_with_config`].
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [value, _format] = take_function_args(self.name(), arg_types)?;
+        let value = match value {
+            Utf8 | LargeUtf8 | Utf8View => Timestamp(self.unit, Some("+00".into())),
+            // As with the signatures of nanoseconds, where it is the first
+            DataType::Null => Date32,
+            Date32 | Date64 | Time32(Millisecond | Second) | Timestamp(_, _) => {
+                value.clone()
+            }
+            Time64(Nanosecond | Microsecond) | Duration(_) => value.clone(),
+            other => {
+                return plan_err!(
+                    "Function 'to_char' expects a date, time, timestamp or duration but received {other}"
+                );
+            }
+        };
+        Ok(vec![value, Utf8])
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
@@ -774,6 +826,91 @@ mod tests {
         assert_eq!(
             result.err().unwrap().strip_backtrace(),
             "Execution error: Format for `to_char` must be non-null Utf8, received Timestamp(ns)"
+        );
+    }
+
+    #[test]
+    fn to_char_default_unit_of_strings() {
+        use crate::datetime::common::coerced_types;
+        use datafusion_expr::ScalarUDF;
+
+        let coerce = |setting: &str, args: &[DataType]| {
+            let udf = ScalarUDF::from(ToCharFunc::new_with_config(
+                &crate::datetime::common::config_with_unit(setting),
+            ));
+            coerced_types(args, &udf).unwrap()
+        };
+
+        for (setting, unit) in [
+            ("s", TimeUnit::Second),
+            ("ms", TimeUnit::Millisecond),
+            ("us", TimeUnit::Microsecond),
+            ("ns", TimeUnit::Nanosecond),
+        ] {
+            // A string is a timestamp of the unit of the setting, in UTC, as it
+            // always has been with nanoseconds
+            for format in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+                assert_eq!(
+                    coerce(setting, &[DataType::Utf8, format]),
+                    vec![
+                        DataType::Timestamp(unit, Some("+00".into())),
+                        DataType::Utf8
+                    ],
+                    "{setting}"
+                );
+            }
+            // The other types keep theirs
+            for value in [
+                DataType::Date32,
+                DataType::Date64,
+                DataType::Time32(TimeUnit::Second),
+                DataType::Time64(TimeUnit::Microsecond),
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                DataType::Timestamp(TimeUnit::Second, None),
+                DataType::Duration(TimeUnit::Millisecond),
+            ] {
+                assert_eq!(
+                    coerce(setting, &[value.clone(), DataType::Utf8]),
+                    vec![value.clone(), DataType::Utf8],
+                    "{value} with {setting}"
+                );
+            }
+            // A timestamp with a time zone keeps its own unit when the setting is
+            // not nanoseconds. With nanoseconds the signatures have always coerced
+            // it to nanoseconds.
+            let value = DataType::Timestamp(TimeUnit::Second, Some("+05:30".into()));
+            let expected = if unit == TimeUnit::Nanosecond {
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("+05:30".into()))
+            } else {
+                value.clone()
+            };
+            assert_eq!(
+                coerce(setting, &[value, DataType::Utf8]),
+                vec![expected, DataType::Utf8],
+                "{setting}"
+            );
+            assert_eq!(
+                coerce(setting, &[DataType::Null, DataType::Utf8]),
+                vec![DataType::Date32, DataType::Utf8],
+                "{setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn to_char_default_unit_rejects_other_types() {
+        use crate::datetime::common::coerced_types;
+        use datafusion_expr::ScalarUDF;
+
+        let udf = ScalarUDF::from(ToCharFunc::new_with_config(
+            &crate::datetime::common::config_with_unit("us"),
+        ));
+        let err = coerced_types(&[DataType::Int32, DataType::Utf8], &udf)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("expects a date, time, timestamp or duration"),
+            "{err}"
         );
     }
 }
